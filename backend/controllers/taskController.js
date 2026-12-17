@@ -116,12 +116,13 @@ export const updateTask = async (req, res, next) => {
       const statusChanged = validation.data.status && validation.data.status !== task.status;
       const oldStatus = task.status;
 
-      task = await Task.findByIdAndUpdate(
-        req.params.id,
+      task = await Task.findOneAndUpdate(
+        { _id: req.params.id, user: req.user._id },
         { $set: validation.data },
         { new: true, runValidators: true }
       );
 
+      if (!task) return next(new ErrorResponse('Task not found', 404));
       if (statusChanged) {
         const oldColTasks = await Task.find({ user: req.user._id, status: oldStatus }).sort({ position: 1 });
         for (let i = 0; i < oldColTasks.length; i++) {
@@ -167,12 +168,10 @@ export const deleteTask = async (req, res, next) => {
     const isDbConnected = mongoose.connection.readyState === 1;
 
     if (isDbConnected) {
-      const task = await Task.findOne({ _id: req.params.id, user: req.user._id });
+      const task = await Task.findOneAndDelete({ _id: req.params.id, user: req.user._id });
       if (!task) {
         return next(new ErrorResponse('Task not found', 404));
       }
-
-      await task.deleteOne();
 
       const colTasks = await Task.find({ user: req.user._id, status: task.status }).sort({ position: 1 });
       for (let i = 0; i < colTasks.length; i++) {

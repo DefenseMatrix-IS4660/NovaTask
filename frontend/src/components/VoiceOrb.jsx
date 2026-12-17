@@ -6,7 +6,7 @@ import { fadeIn, scaleIn, orbPulse } from '../animations/motion';
 import NovaAvatar from './NovaAvatar';
 
 const VoiceOrb = () => {
-  const { voiceState, transcript, voiceMessage, pendingAction, handleVoiceCommand, startListening, stopListening } = useVoice();
+  const { voiceState, transcript, voiceMessage, pendingAction, busy, decideAction, startListening, stopListening } = useVoice();
   const [isOpen, setIsOpen] = useState(false);
 
   // Determine background styling based on assistant status
@@ -27,12 +27,14 @@ const VoiceOrb = () => {
     switch (voiceState) {
       case 'listening': return 'Listening...';
       case 'thinking': return 'Thinking...';
+      case 'review': return 'Awaiting confirmation';
       case 'completed': return 'Action completed';
       default: return 'Nova Ready';
     }
   };
 
   const handleFaceClick = () => {
+    if (pendingAction?.pendingId) return;
     if (isOpen) {
       stopListening();
       setIsOpen(false);
@@ -46,7 +48,7 @@ const VoiceOrb = () => {
     <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end">
       {/* Expanded Interface Dialog */}
       <AnimatePresence>
-        {isOpen && (
+        {(isOpen || pendingAction?.pendingId) && (
           <motion.div
             variants={scaleIn}
             initial="hidden"
@@ -61,7 +63,7 @@ const VoiceOrb = () => {
                 <span className="font-display font-semibold text-white tracking-wide">Nova AI Assistant</span>
               </div>
               <button 
-                onClick={() => { setIsOpen(false); stopListening(); }}
+                onClick={() => { if (pendingAction?.pendingId) decideAction(false); setIsOpen(false); stopListening(); }}
                 className="text-zinc-400 hover:text-white transition-colors"
                 aria-label="Close Assistant"
               >
@@ -81,7 +83,7 @@ const VoiceOrb = () => {
               </div>
 
               {/* Spoken Text Result */}
-              {transcript && (
+              {transcript && !pendingAction?.pendingId && (
                 <div className="bg-zinc-900/50 rounded-lg p-3 border border-zinc-800/60">
                   <p className="text-xs text-zinc-400 mb-1">You said:</p>
                   <p className="text-sm text-zinc-100 font-medium font-sans">"{transcript}"</p>
@@ -89,23 +91,24 @@ const VoiceOrb = () => {
               )}
 
               {/* Pending confirmation visual card */}
-              {pendingAction && pendingAction.type === 'delete' && (
+              {pendingAction?.pendingId && (
                 <div className="bg-red-950/40 border border-red-900/60 rounded-xl p-3.5 flex flex-col gap-3">
                   <p className="text-xs text-red-200 font-normal leading-relaxed">
-                    Are you sure you want to delete task <strong>"{pendingAction.taskTitle}"</strong>?
+                    <bdi className="block max-h-36 overflow-auto break-words">{pendingAction.summary}</bdi>
+                    {pendingAction.taskId && <small>Task ID {pendingAction.taskId}</small>}
                   </p>
                   <div className="flex gap-2">
                     <button 
-                      onClick={() => handleVoiceCommand('no')}
+                      disabled={busy} onClick={() => decideAction(false)}
                       className="flex-1 py-2 bg-zinc-850 hover:bg-zinc-800 text-zinc-300 rounded-xl text-xs font-semibold cursor-pointer transition-colors border border-zinc-800"
                     >
                       Cancel
                     </button>
                     <button 
-                      onClick={() => handleVoiceCommand('yes')}
+                      disabled={busy} onClick={() => decideAction(true)}
                       className="flex-1 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold cursor-pointer transition-colors shadow-lg shadow-red-900/20"
                     >
-                      Yes, Delete
+                      Confirm
                     </button>
                   </div>
                 </div>
