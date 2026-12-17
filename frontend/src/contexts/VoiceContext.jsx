@@ -3,11 +3,17 @@ import { useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import api from '../services/api';
 import { useAuth } from './AuthContext';
+import {
+  parseVoiceCommandLocally,
+  isVoiceApiUnavailable,
+  voiceApiErrorMessage,
+  allowLocalVoiceResult,
+} from '../utils/voiceFallback';
 
 const VoiceContext = createContext(undefined);
 
 export const VoiceProvider = ({ children }) => {
-  const { settings } = useAuth();
+  const { settings, isAuthenticated } = useAuth();
   const settingsRef = useRef(settings);
   
   useEffect(() => {
@@ -60,8 +66,6 @@ export const VoiceProvider = ({ children }) => {
       rec.onresult = async (event) => {
         const text = event.results[0][0].transcript;
         const lowerText = text.toLowerCase().trim();
-        
-        console.log(`[SPEECH RECOGNIZED] State: ${voiceStateRef.current}, Text: "${lowerText}"`);
 
         if (voiceStateRef.current === 'ready') {
           const configWakePhrase = (settingsRef.current?.voiceWakePhrase || 'Hey Nova').toLowerCase();
@@ -226,42 +230,18 @@ export const VoiceProvider = ({ children }) => {
     }
   };
 
-  // Process matching commands
-  const parseVoiceCommandLocally = (text) => {
-    const query = text.toLowerCase().trim();
-
-    if (query.includes('open dashboard') || query.includes('go to dashboard')) {
-      return { action: 'navigatePage', parameters: { page: 'dashboard' }, response: 'Confirming. Navigating to dashboard.' };
-    }
-    if (query.includes('open tasks') || query.includes('go to tasks') || query.includes('show tasks') || query.includes('my task') || query.includes('my tasks')) {
-      return { action: 'navigatePage', parameters: { page: 'tasks' }, response: 'Confirming. Opening your task manager.' };
-    }
-    if (query.includes('go to login') || query.includes('open login') || query.includes('login page') || query.includes('sign in')) {
-      return { action: 'navigatePage', parameters: { page: 'login' }, response: 'Confirming. Redirecting to sign in.' };
-    }
-    if (query.includes('create account') || query.includes('sign up') || query.includes('go to register')) {
-      return { action: 'navigatePage', parameters: { page: 'register' }, response: 'Confirming. Redirecting to registration.' };
-    }
-    if (query.includes('login with google') || query.includes('continue with google') || query.includes('sign in with google')) {
-      return { action: 'loginOAuth', parameters: { provider: 'google' }, response: 'Confirming. Logging in with Google.' };
-    }
-    if (query.includes('logout') || query.includes('log out')) {
-      return { action: 'logout', parameters: {}, response: 'Confirming. Logging out of your workspace.' };
-    }
-
-    return {
-      action: 'none',
-      parameters: {},
-      response: "I recognized your transcript, but that command doesn't map to a workspace tool. Try saying 'Open Tasks' or 'Create Task [Title]'."
-    };
-  };
-
   const handleVoiceCommand = async (command) => {
     const text = command.trim();
     if (!text) return;
 
+    // ISP-03 3.6: once signed out, a follow-up left from the session is dropped and the
+    // command goes to the signed-out handling below, which never calls the API
+    if (pendingAction && !isAuthenticated) {
+      setPendingAction(null);
+    }
+
     // Check if there is a pending action (e.g. deletion confirmation or edit details)
-    if (pendingAction) {
+    if (pendingAction && isAuthenticated) {
       const lowerText = text.toLowerCase().trim();
 
       if (pendingAction.type === 'selectTaskToEdit') {
@@ -470,8 +450,16 @@ export const VoiceProvider = ({ children }) => {
         } catch (err) {
           toast.dismiss(loadToast);
           console.error(err);
-          speak('Failed to update task.');
-          setVoiceMessage('Error updating task.');
+          if (err?.response && !isVoiceApiUnavailable(err)) {
+            // Show the voice API's decision (400, 401 or 429)
+            const msg = voiceApiErrorMessage(err);
+            speak(msg);
+            setVoiceMessage(msg);
+            toast.error(msg);
+          } else {
+            speak('Failed to update task.');
+            setVoiceMessage('Error updating task.');
+          }
           setVoiceState('ready');
         }
         setPendingAction(null);
@@ -486,17 +474,30 @@ export const VoiceProvider = ({ children }) => {
     try {
       // Forward text to the backend API to handle NLP intent classification (Gemini or semantic fallback)
       let parsedResult;
-      try {
-        const res = await api.post('/voice/process', { transcript: text });
-        parsedResult = res.data;
-      } catch (error) {
-        console.warn('Voice backend unavailable, using local fallback parser.', error);
-        parsedResult = parseVoiceCommandLocally(text);
+      if (!isAuthenticated) {
+        // ISP-03 3.6: before sign-in the browser parser only opens the login or registration page
+        parsedResult = allowLocalVoiceResult(parseVoiceCommandLocally(text), { signedIn: false });
+      } else {
+        try {
+          const res = await api.post('/voice/process', { transcript: text });
+          parsedResult = res.data;
+        } catch (error) {
+          if (!isVoiceApiUnavailable(error)) {
+            // HTTP 400, 401 or 429: show the server's decision, never fall back
+            const msg = voiceApiErrorMessage(error);
+            speak(msg);
+            setVoiceMessage(msg);
+            toast.error(msg);
+            setVoiceState('ready');
+            return;
+          }
+          console.warn('Voice backend unavailable, using local navigation commands only.');
+          // Only page navigation runs locally
+          parsedResult = allowLocalVoiceResult(parseVoiceCommandLocally(text), { signedIn: true });
+        }
       }
 
       const { action, parameters, response } = parsedResult;
-
-      console.log(`[VOICE AGENT RESPONSE] Action: ${action}, Params:`, parameters);
 
       if (action === 'askDeleteConfirmation') {
         setVoiceMessage(response);
@@ -723,7 +724,7 @@ export const VoiceProvider = ({ children }) => {
       }
 
     } catch (error) {
-      console.error('Voice processing action error:', error);
+      console.error('Voice processing action error:', error?.message);
       speak('Failed to process command.');
       setVoiceMessage('Error processing voice query.');
       setVoiceState('ready');

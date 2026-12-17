@@ -24,6 +24,31 @@ jobs:
           # Full history so SonarQube can tell new code from old code
           fetch-depth: 0
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      # Test coverage for the quality gate. Paths in the coverage files are made relative to the
+      # repository root so SonarQube can match them to the source files.
+      - name: Backend tests with coverage
+        working-directory: backend
+        run: |
+          npm ci
+          npm run test:coverage
+          sed -i 's#^SF:#SF:backend/#' coverage/lcov.info
+
+      - name: Frontend tests with coverage
+        working-directory: frontend
+        run: |
+          npm ci --legacy-peer-deps
+          npm run test:coverage
+          sed -i 's#^SF:#SF:frontend/#' coverage/lcov.info
+
       - name: Run the SonarQube scan
         uses: SonarSource/sonarqube-scan-action@v8.5.1
         env:

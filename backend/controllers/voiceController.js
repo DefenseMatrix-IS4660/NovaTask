@@ -1,5 +1,8 @@
 import mongoose from 'mongoose';
 import { ErrorResponse } from '../middleware/errorMiddleware.js';
+import { reserveAiUnits, releaseAiUnits } from '../utils/aiQuota.js';
+
+const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
 
 /**
  * Local Semantic Parser Fallback (when Gemini API Key is missing or offline)
@@ -299,7 +302,7 @@ export const localIntentParser = (text, context) => {
 
 // @desc    Process Voice Command using Gemini API Function Calling (with local parser fallback)
 // @route   POST /api/voice/process
-// @access  Private (or Public for auth page redirect commands)
+// @access  Private
 export const processVoiceCommand = async (req, res, next) => {
   try {
     const { transcript, context } = req.body;
@@ -316,10 +319,21 @@ export const processVoiceCommand = async (req, res, next) => {
       return res.status(200).json(localResult);
     }
 
+    // ISP-03 3.3 and 3.6: reserve budget units before any Gemini call
+    const quota = await reserveAiUnits(req.user._id);
+    if (quota.status === 'user_limit') {
+      return next(new ErrorResponse('You have reached your daily voice assistant limit. Please try again tomorrow.', 429));
+    }
+    if (quota.status !== 'reserved') {
+      // Application budget spent or quota store unavailable: Gemini is not called, the local parser answers
+      return res.status(200).json(localIntentParser(transcript, context));
+    }
+
+    // Units count as used once the request is sent, even if Gemini fails
+    let geminiRequestSent = false;
+
     // Call Gemini API generateContent with Function Calling
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`;
-      
       const systemInstructionText = `You are Nova, a helpful AI productivity assistant for NovaTask Workspace. Call appropriate tools to navigate pages, create tasks, update tasks, request deletion confirmation, ask what changes to make, log in or log out based on the user request. Keep conversational responses short and helpful. ${context && context.taskTitle ? `The user is currently editing or referencing a task with the title "${context.taskTitle}". If they ask to make changes (like change due date, title, description, priority, category, status), use "${context.taskTitle}" as the target taskTitle.` : ''}`;
 
       const payload = {
@@ -454,12 +468,16 @@ export const processVoiceCommand = async (req, res, next) => {
         ]
       };
 
-      const response = await fetch(url, {
+      const body = JSON.stringify(payload);
+      geminiRequestSent = true;
+      // ISP-03 / SR3.7: the key goes in a header, never in the URL
+      const response = await fetch(GEMINI_URL, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          'x-goog-api-key': geminiApiKey
         },
-        body: JSON.stringify(payload)
+        body
       });
 
       const data = await response.json();
@@ -476,8 +494,6 @@ export const processVoiceCommand = async (req, res, next) => {
         const functionCall = part.functionCall;
         const name = functionCall.name;
         const args = functionCall.args || {};
-
-        console.log(`[GEMINI TOOL CALL SELECT] Name: ${name}, Args:`, args);
 
         let responseText = '';
         if (name === 'navigatePage') {
@@ -527,7 +543,12 @@ export const processVoiceCommand = async (req, res, next) => {
       res.status(200).json(fallback);
 
     } catch (apiError) {
-      console.error('[GEMINI API ERROR]', apiError.message);
+      if (!geminiRequestSent) {
+        // Gemini was never called, so this request gives back only its own units
+        await releaseAiUnits(quota.reservation);
+      }
+      // Fixed text only: the provider's error message can carry request details (T3-10)
+      console.error('[GEMINI API ERROR] Gemini request failed; using the local parser.');
       // Fallback on request failure
       const localResult = localIntentParser(transcript, context);
       res.status(200).json(localResult);
