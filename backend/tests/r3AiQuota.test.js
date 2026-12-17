@@ -198,8 +198,8 @@ test('SR3.7: the Gemini key is sent in the x-goog-api-key header, never in the U
 test('T09: two instances share the application minute budget and calls resume in the next minute', async () => {
   const AiUsageOnSecond = secondInstance.model('AiUsage', AiUsageSchema);
   const budgets = { userDaily: 100, appDaily: 7, appMinute: 5, timeZone: 'America/Los_Angeles' };
-  const minuteOne = new Date('2026-12-17T10:00:10Z');
-  const minuteTwo = new Date('2026-12-17T10:01:10Z');
+  const minuteOne = new Date('2030-06-17T10:00:10Z');
+  const minuteTwo = new Date('2030-06-17T10:01:10Z');
 
   const burst = (now) =>
     Promise.all(
@@ -217,25 +217,25 @@ test('T09: two instances share the application minute budget and calls resume in
   const second = await burst(minuteTwo);
   assert.equal(second.filter((r) => r.status === 'reserved').length, 2);
   assert.ok(second.filter((r) => r.status !== 'reserved').every((r) => r.scope === 'app_day'));
-  assert.equal(await countOf('app:day:2026-12-17'), 7);
+  assert.equal(await countOf('app:day:2030-06-17'), 7);
 });
 
 test('T09: the minute budget holds across a clock-minute boundary (rolling 60 seconds)', async () => {
   const budgets = { userDaily: 100, appDaily: 100, appMinute: 1, timeZone: 'America/Los_Angeles' };
 
-  assert.equal((await reserveAiUnits('user-a', { budgets, now: new Date('2026-12-17T10:00:59.990Z') })).status, 'reserved');
+  assert.equal((await reserveAiUnits('user-a', { budgets, now: new Date('2030-06-17T10:00:59.990Z') })).status, 'reserved');
   // 20 ms later, in the next clock minute: still within 60 seconds of the first call
-  const early = await reserveAiUnits('user-b', { budgets, now: new Date('2026-12-17T10:01:00.010Z') });
+  const early = await reserveAiUnits('user-b', { budgets, now: new Date('2030-06-17T10:01:00.010Z') });
   assert.equal(early.status, 'app_limit');
   assert.equal(early.scope, 'app_minute');
   // More than 60 seconds after the first call
-  assert.equal((await reserveAiUnits('user-b', { budgets, now: new Date('2026-12-17T10:02:00.000Z') })).status, 'reserved');
+  assert.equal((await reserveAiUnits('user-b', { budgets, now: new Date('2030-06-17T10:02:00.000Z') })).status, 'reserved');
 });
 
 test('T09: two instances share one user daily budget under simultaneous requests', async () => {
   const AiUsageOnSecond = secondInstance.model('AiUsage', AiUsageSchema);
   const budgets = { userDaily: 3, appDaily: 100, appMinute: 50, timeZone: 'America/Los_Angeles' };
-  const now = new Date('2026-12-17T10:00:10Z');
+  const now = new Date('2030-06-17T10:00:10Z');
 
   const results = await Promise.all(
     Array.from({ length: 10 }, (_, i) =>
@@ -245,7 +245,7 @@ test('T09: two instances share one user daily budget under simultaneous requests
 
   assert.equal(results.filter((r) => r.status === 'reserved').length, 3);
   assert.equal(results.filter((r) => r.status === 'user_limit').length, 7);
-  assert.equal(await countOf('user:same-user:day:2026-12-17'), 3);
+  assert.equal(await countOf('user:same-user:day:2030-06-17'), 3);
 });
 
 test('T09: simultaneous requests through the API make no extra Gemini call within the minute', async () => {
@@ -318,7 +318,7 @@ test('T10: a spent application budget stops Gemini calls and the local parser st
 
 test('Partial reservation failure: units already taken are rolled back (all or none)', async () => {
   const budgets = { userDaily: 10, appDaily: 10, appMinute: 1, timeZone: 'America/Los_Angeles' };
-  const now = new Date('2026-12-17T10:00:10Z');
+  const now = new Date('2030-06-17T10:00:10Z');
 
   assert.equal((await reserveAiUnits('first-user', { budgets, now })).status, 'reserved');
   const second = await reserveAiUnits('second-user', { budgets, now });
@@ -326,13 +326,14 @@ test('Partial reservation failure: units already taken are rolled back (all or n
   assert.equal(second.status, 'app_limit');
   assert.equal(second.scope, 'app_minute');
   // The second user's unit and the second app-day unit were rolled back with the transaction
-  assert.equal(await countOf('user:second-user:day:2026-12-17'), 0);
-  assert.equal(await countOf('app:day:2026-12-17'), 1);
+  assert.equal(await countOf('user:second-user:day:2030-06-17'), 0);
+  assert.equal(await countOf('app:day:2030-06-17'), 1);
   assert.equal(await minuteCalls(), 1);
 });
 
-// The controller treats any 'unavailable' result like the SR3.5 case: local parser, no Gemini call
-test('Transaction failure: nothing is reserved and the result is unavailable', async () => {
+// Rollback of a partly made reservation is checked by the partial reservation test above. The
+// controller treats any 'unavailable' result like the SR3.5 case: local parser, no Gemini call.
+test('Session start failure: nothing is reserved and the result is unavailable', async () => {
   const failingModel = {
     db: {
       readyState: 1,
@@ -353,16 +354,16 @@ test('Transaction failure: nothing is reserved and the result is unavailable', a
 
 test('Release gives back only the request\'s own units, once', async () => {
   const budgets = { userDaily: 10, appDaily: 10, appMinute: 10, timeZone: 'America/Los_Angeles' };
-  const now = new Date('2026-12-17T10:00:10Z');
+  const now = new Date('2030-06-17T10:00:10Z');
 
   await reserveAiUnits('other-user', { budgets, now });
   const mine = await reserveAiUnits('my-user', { budgets, now });
 
   assert.equal(await releaseAiUnits(mine.reservation), true);
   assert.equal(await releaseAiUnits(mine.reservation), false);
-  assert.equal(await countOf('user:my-user:day:2026-12-17'), 0);
-  assert.equal(await countOf('user:other-user:day:2026-12-17'), 1);
-  assert.equal(await countOf('app:day:2026-12-17'), 1);
+  assert.equal(await countOf('user:my-user:day:2030-06-17'), 0);
+  assert.equal(await countOf('user:other-user:day:2030-06-17'), 1);
+  assert.equal(await countOf('app:day:2030-06-17'), 1);
   assert.equal(await minuteCalls(), 1);
 });
 
@@ -426,10 +427,11 @@ test('SR3.4: budgets follow the policy formula and configuration can only lower 
 test('SR3.4: daily budgets reset at midnight Pacific time, with the provider quota', async () => {
   const budgets = { userDaily: 1, appDaily: 100, appMinute: 50, timeZone: 'America/Los_Angeles' };
 
-  // 07:30 and 07:59 UTC are still 16 December in California (UTC-8); 08:01 UTC is 17 December
-  assert.equal((await reserveAiUnits('night-user', { budgets, now: new Date('2026-12-17T07:30:00Z') })).status, 'reserved');
-  assert.equal((await reserveAiUnits('night-user', { budgets, now: new Date('2026-12-17T07:59:00Z') })).status, 'user_limit');
-  assert.equal((await reserveAiUnits('night-user', { budgets, now: new Date('2026-12-17T08:01:00Z') })).status, 'reserved');
+  // 07:30 and 07:59 UTC are still 16 December in California (UTC-8); 08:01 UTC is 17 December.
+  // Test dates are in the future so MongoDB's expiry (TTL) cannot remove the counters mid-test.
+  assert.equal((await reserveAiUnits('night-user', { budgets, now: new Date('2030-12-17T07:30:00Z') })).status, 'reserved');
+  assert.equal((await reserveAiUnits('night-user', { budgets, now: new Date('2030-12-17T07:59:00Z') })).status, 'user_limit');
+  assert.equal((await reserveAiUnits('night-user', { budgets, now: new Date('2030-12-17T08:01:00Z') })).status, 'reserved');
 });
 
 test('SR3.2: two instances share one rate limiter count', async () => {
