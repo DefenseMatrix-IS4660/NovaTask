@@ -9,7 +9,9 @@ import { loadAiBudgets, dayWindow } from '../utils/aiQuota.js';
 const days = Number.parseInt(process.argv[2], 10) || 7;
 const budgets = loadAiBudgets();
 const timeZone = budgets?.timeZone;
-const firstDay = dayWindow(new Date(Date.now() - (days - 1) * 24 * 60 * 60 * 1000), timeZone);
+// Count back whole calendar days from today's quota day, so clock changes cannot shift the range
+const [year, month, day] = dayWindow(new Date(), timeZone).split('-').map(Number);
+const firstDay = new Date(Date.UTC(year, month - 1, day - (days - 1))).toISOString().slice(0, 10);
 
 await mongoose.connect(process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/novatask');
 

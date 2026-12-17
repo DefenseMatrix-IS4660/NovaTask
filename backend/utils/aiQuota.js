@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import AiUsage from '../models/AiUsage.js';
 
 // ISP-03 3.4: fixed values from the policy
@@ -82,12 +83,15 @@ export const dayWindow = (now, timeZone = DEFAULT_QUOTA_TIME_ZONE) => {
   return `${part('year')}-${part('month')}-${part('day')}`;
 };
 
-// The UTC minute (YYYY-MM-DDTHH:mm)
-const minuteWindow = (now) => now.toISOString().slice(0, 16);
+// The per-minute budget is a rolling 60-second window held in one document
+export const APP_MINUTE_ID = 'app:minute';
+const MINUTE_MS = 60 * 1000;
 
 /**
  * ISP-03 3.3: reserve one unit from the user's daily budget and the application's daily and
  * per-minute budgets in one MongoDB transaction, all or none, before Gemini is called.
+ * The per-minute budget counts the calls reserved in the last 60 seconds, so no 60-second
+ * period can exceed it, whatever the provider's window alignment.
  *
  * Returns one of:
  *   { status: 'reserved', reservation }  Gemini may be called
@@ -98,7 +102,7 @@ const minuteWindow = (now) => now.toISOString().slice(0, 16);
  */
 export const reserveAiUnits = async (
   userId,
-  { budgets = loadAiBudgets(), now = new Date(), model = AiUsage } = {}
+  { budgets = loadAiBudgets(), now: fixedNow, model = AiUsage } = {}
 ) => {
   if (!budgets) {
     return { status: 'unavailable', reason: 'budgets_not_configured' };
@@ -108,30 +112,25 @@ export const reserveAiUnits = async (
   }
 
   const user = String(userId);
-  const day = dayWindow(now, budgets.timeZone);
-  const minute = minuteWindow(now);
-  const dayExpiry = new Date(now.getTime() + DAY_COUNTER_RETENTION_MS);
-
-  // The user's budget is checked first, so a spent user budget always gives HTTP 429
-  const counters = [
-    { _id: `user:${user}:day:${day}`, scope: 'user_day', user, window: day, limit: budgets.userDaily, expiresAt: dayExpiry },
-    { _id: `app:day:${day}`, scope: 'app_day', user: null, window: day, limit: budgets.appDaily, expiresAt: dayExpiry },
-    {
-      _id: `app:minute:${minute}`,
-      scope: 'app_minute',
-      user: null,
-      window: minute,
-      limit: budgets.appMinute,
-      expiresAt: new Date(now.getTime() + MINUTE_COUNTER_RETENTION_MS),
-    },
-  ];
+  let reservation;
 
   let session;
   try {
     session = await model.db.startSession();
     await session.withTransaction(async () => {
-      for (const { _id, limit, ...fields } of counters) {
-        // Create the window's counter if it does not exist yet
+      // Read the time on every attempt, so a retried transaction counts in the current windows
+      const now = fixedNow ?? new Date();
+      const day = dayWindow(now, budgets.timeZone);
+      const dayExpiry = new Date(now.getTime() + DAY_COUNTER_RETENTION_MS);
+
+      // The user's budget is checked first, so a spent user budget always gives HTTP 429
+      const dayCounters = [
+        { _id: `user:${user}:day:${day}`, scope: 'user_day', user, window: day, limit: budgets.userDaily, expiresAt: dayExpiry },
+        { _id: `app:day:${day}`, scope: 'app_day', user: null, window: day, limit: budgets.appDaily, expiresAt: dayExpiry },
+      ];
+
+      for (const { _id, limit, ...fields } of dayCounters) {
+        // Create the day's counter if it does not exist yet
         await model.updateOne(
           { _id },
           { $setOnInsert: { ...fields, count: 0 } },
@@ -148,12 +147,45 @@ export const reserveAiUnits = async (
           throw new BudgetSpentError(fields.scope);
         }
       }
+
+      // Application per-minute budget: the calls reserved in the last 60 seconds
+      await model.updateOne(
+        { _id: APP_MINUTE_ID },
+        {
+          $setOnInsert: {
+            scope: 'app_minute',
+            user: null,
+            window: 'last 60 seconds',
+            calls: [],
+            expiresAt: new Date(now.getTime() + MINUTE_COUNTER_RETENTION_MS),
+          },
+        },
+        { upsert: true, session }
+      );
+      const minute = await model.findById(APP_MINUTE_ID).session(session).lean();
+      const recent = (minute.calls || []).filter((call) => call.at.getTime() > now.getTime() - MINUTE_MS);
+      if (recent.length >= budgets.appMinute) {
+        throw new BudgetSpentError('app_minute');
+      }
+      const callId = randomUUID();
+      // A concurrent reservation that wrote this document first makes this transaction retry
+      await model.updateOne(
+        { _id: APP_MINUTE_ID },
+        {
+          $set: {
+            calls: [...recent, { id: callId, at: now }],
+            count: recent.length + 1,
+            expiresAt: new Date(now.getTime() + MINUTE_COUNTER_RETENTION_MS),
+          },
+        },
+        { session }
+      );
+
+      // The units this request holds, so it can release only its own
+      reservation = { ids: dayCounters.map((counter) => counter._id), minuteCallId: callId, released: false };
     });
 
-    return {
-      status: 'reserved',
-      reservation: { ids: counters.map((counter) => counter._id), released: false },
-    };
+    return { status: 'reserved', reservation };
   } catch (error) {
     if (error instanceof BudgetSpentError) {
       return error.scope === 'user_day'
@@ -186,6 +218,12 @@ export const releaseAiUnits = async (reservation, { model = AiUsage } = {}) => {
       await model.updateMany(
         { _id: { $in: reservation.ids }, count: { $gt: 0 } },
         { $inc: { count: -1 } },
+        { session }
+      );
+      // Remove only this request's call from the rolling minute window
+      await model.updateOne(
+        { _id: APP_MINUTE_ID, 'calls.id': reservation.minuteCallId },
+        { $pull: { calls: { id: reservation.minuteCallId } }, $inc: { count: -1 } },
         { session }
       );
     });

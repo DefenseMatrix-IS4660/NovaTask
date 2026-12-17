@@ -4,12 +4,15 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 
 import User from '../models/User.js';
 import AiUsage, { AiUsageSchema } from '../models/AiUsage.js';
-import { loadAiBudgets, reserveAiUnits, releaseAiUnits } from '../utils/aiQuota.js';
+import { loadAiBudgets, reserveAiUnits, releaseAiUnits, APP_MINUTE_ID } from '../utils/aiQuota.js';
 import { MongoRateLimitStore } from '../middleware/rateLimitStore.js';
 import { generateAccessToken } from '../utils/jwt.js';
 
@@ -57,6 +60,47 @@ const postVoice = (token, transcript = 'open my tasks', path = '/api/voice/proce
   });
 
 const countOf = async (id) => (await AiUsage.findById(id).lean())?.count ?? 0;
+// Calls held in the rolling 60-second window
+const minuteCalls = async () => (await AiUsage.findById(APP_MINUTE_ID).lean())?.calls?.length ?? 0;
+
+const freePort = () =>
+  new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.on('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+
+// Starts server.js as its own process (a separate server instance) with Gemini stubbed
+const startServerProcess = async (env) => {
+  const port = await freePort();
+  const child = spawn(
+    process.execPath,
+    ['--import', new URL('./support/geminiStub.js', import.meta.url).href, 'server.js'],
+    {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      env: { ...env, PORT: String(port) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+  child.stderr.resume();
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('server process did not start')), 30_000);
+    child.stdout.on('data', (chunk) => {
+      if (String(chunk).includes('Server running')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`server process exited with code ${code}`));
+    });
+  });
+  return { child, url: `http://127.0.0.1:${port}` };
+};
 
 before(async () => {
   replSet = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
@@ -166,14 +210,26 @@ test('T09: two instances share the application minute budget and calls resume in
 
   const first = await burst(minuteOne);
   assert.equal(first.filter((r) => r.status === 'reserved').length, 5);
-  assert.ok(first.filter((r) => r.status !== 'reserved').every((r) => r.status === 'app_limit'));
-  assert.equal(await countOf('app:minute:2026-12-17T10:00'), 5);
+  assert.ok(first.filter((r) => r.status !== 'reserved').every((r) => r.scope === 'app_minute'));
+  assert.equal(await minuteCalls(), 5);
 
-  // Next minute: the minute budget is free again, but only 2 of the 7 daily units remain
+  // 60 seconds later the minute budget is free again, but only 2 of the 7 daily units remain
   const second = await burst(minuteTwo);
   assert.equal(second.filter((r) => r.status === 'reserved').length, 2);
   assert.ok(second.filter((r) => r.status !== 'reserved').every((r) => r.scope === 'app_day'));
   assert.equal(await countOf('app:day:2026-12-17'), 7);
+});
+
+test('T09: the minute budget holds across a clock-minute boundary (rolling 60 seconds)', async () => {
+  const budgets = { userDaily: 100, appDaily: 100, appMinute: 1, timeZone: 'America/Los_Angeles' };
+
+  assert.equal((await reserveAiUnits('user-a', { budgets, now: new Date('2026-12-17T10:00:59.990Z') })).status, 'reserved');
+  // 20 ms later, in the next clock minute: still within 60 seconds of the first call
+  const early = await reserveAiUnits('user-b', { budgets, now: new Date('2026-12-17T10:01:00.010Z') });
+  assert.equal(early.status, 'app_limit');
+  assert.equal(early.scope, 'app_minute');
+  // More than 60 seconds after the first call
+  assert.equal((await reserveAiUnits('user-b', { budgets, now: new Date('2026-12-17T10:02:00.000Z') })).status, 'reserved');
 });
 
 test('T09: two instances share one user daily budget under simultaneous requests', async () => {
@@ -194,11 +250,6 @@ test('T09: two instances share one user daily budget under simultaneous requests
 
 test('T09: simultaneous requests through the API make no extra Gemini call within the minute', async () => {
   process.env.AI_APP_MINUTE_BUDGET = '3';
-  // Keep the burst inside one UTC minute
-  const second = new Date().getUTCSeconds();
-  if (second >= 55) {
-    await new Promise((resolve) => setTimeout(resolve, (61 - second) * 1000));
-  }
 
   const responses = await Promise.all(
     Array.from({ length: 8 }, (_, i) => postVoice(i % 2 === 0 ? tokenA : tokenB, 'open dashboard'))
@@ -209,6 +260,41 @@ test('T09: simultaneous requests through the API make no extra Gemini call withi
   assert.equal(gemini.calls.length, 3);
   // The other five were answered by the local parser
   assert.equal(bodies.filter((body) => body.parameters.page === 'dashboard').length, 5);
+});
+
+test('T09: two server processes share the minute budget, so no extra Gemini call is made', async () => {
+  const env = {
+    ...process.env,
+    GEMINI_DAILY_LIMIT: '1000',
+    GEMINI_MINUTE_LIMIT: '100',
+    AI_EXPECTED_USERS: '10',
+    AI_APP_MINUTE_BUDGET: '3',
+  };
+  delete env.VERCEL; // each process starts its own listener
+  delete env.NODE_TEST_CONTEXT;
+
+  const servers = await Promise.all([startServerProcess(env), startServerProcess(env)]);
+  try {
+    const stubCalls = mongoose.connection.collection('geministubcalls');
+    await stubCalls.deleteMany({});
+
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        realFetch(`${servers[i % 2].url}/api/voice/process`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${i % 2 === 0 ? tokenA : tokenB}` },
+          body: JSON.stringify({ transcript: 'open dashboard' }),
+        })
+      )
+    );
+
+    assert.ok(responses.every((res) => res.status === 200));
+    // Across both processes, Gemini received exactly the 3 calls the minute budget allows
+    assert.equal(await stubCalls.countDocuments(), 3);
+    assert.equal(await minuteCalls(), 3);
+  } finally {
+    for (const { child } of servers) child.kill();
+  }
 });
 
 // ---------------------------------------------------------------- T10
@@ -242,6 +328,27 @@ test('Partial reservation failure: units already taken are rolled back (all or n
   // The second user's unit and the second app-day unit were rolled back with the transaction
   assert.equal(await countOf('user:second-user:day:2026-12-17'), 0);
   assert.equal(await countOf('app:day:2026-12-17'), 1);
+  assert.equal(await minuteCalls(), 1);
+});
+
+// The controller treats any 'unavailable' result like the SR3.5 case: local parser, no Gemini call
+test('Transaction failure: nothing is reserved and the result is unavailable', async () => {
+  const failingModel = {
+    db: {
+      readyState: 1,
+      startSession: async () => {
+        throw new Error('transaction numbers are only allowed on a replica set member');
+      },
+    },
+  };
+  const budgets = { userDaily: 10, appDaily: 10, appMinute: 10, timeZone: 'America/Los_Angeles' };
+
+  const result = await reserveAiUnits('any-user', { budgets, model: failingModel });
+
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.reason, 'reservation_failed');
+  // A failed release reports false instead of throwing
+  assert.equal(await releaseAiUnits({ ids: ['x'], minuteCallId: 'y', released: false }, { model: failingModel }), false);
 });
 
 test('Release gives back only the request\'s own units, once', async () => {
@@ -256,6 +363,7 @@ test('Release gives back only the request\'s own units, once', async () => {
   assert.equal(await countOf('user:my-user:day:2026-12-17'), 0);
   assert.equal(await countOf('user:other-user:day:2026-12-17'), 1);
   assert.equal(await countOf('app:day:2026-12-17'), 1);
+  assert.equal(await minuteCalls(), 1);
 });
 
 test('Gemini outage: the local parser answers and the sent request still counts as used', async () => {
@@ -270,7 +378,10 @@ test('Gemini outage: the local parser answers and the sent request still counts 
   assert.equal(await AiUsage.countDocuments({ scope: 'user_day', count: 1 }), 1);
 });
 
-test('MongoDB unavailable: no reservation is made, so Gemini is not called', async () => {
+// Over HTTP, a request while MongoDB is down already fails the sign-in check (401). This checks
+// the quota helper itself; the controller's handling of an unavailable result (local parser, no
+// Gemini call) is covered by the SR3.5 test below.
+test('Quota store unavailable: the reservation helper refuses without touching MongoDB', async () => {
   const disconnected = new mongoose.Mongoose();
   const model = disconnected.model('AiUsage', AiUsageSchema);
   const budgets = { userDaily: 10, appDaily: 10, appMinute: 10, timeZone: 'America/Los_Angeles' };
@@ -346,4 +457,34 @@ test('SR3.2: two instances share one rate limiter count', async () => {
 
   storeA.fallback.shutdown?.();
   storeB.fallback.shutdown?.();
+});
+
+test('SR3.2: while MongoDB is unavailable or failing, the limiter still counts (per instance)', async () => {
+  const offline = new MongoRateLimitStore({ prefix: 'test:', model: { db: { readyState: 0 } } });
+  offline.init({ windowMs: 60_000 });
+  assert.equal((await offline.increment('198.51.100.7')).totalHits, 1);
+  assert.equal((await offline.increment('198.51.100.7')).totalHits, 2);
+  await offline.decrement('198.51.100.7');
+  assert.equal((await offline.get('198.51.100.7')).totalHits, 1);
+  await offline.resetKey('198.51.100.7');
+  assert.equal(await offline.get('198.51.100.7'), undefined);
+
+  const fail = async () => {
+    throw new Error('connection reset');
+  };
+  const failing = new MongoRateLimitStore({
+    prefix: 'test:',
+    model: {
+      db: { readyState: 1 },
+      collection: { findOne: fail, findOneAndUpdate: fail, updateOne: fail, deleteOne: fail },
+    },
+  });
+  failing.init({ windowMs: 60_000 });
+  assert.equal((await failing.increment('198.51.100.8')).totalHits, 1);
+  assert.equal((await failing.get('198.51.100.8')).totalHits, 1);
+  await failing.decrement('198.51.100.8');
+  await failing.resetKey('198.51.100.8');
+
+  offline.fallback.shutdown?.();
+  failing.fallback.shutdown?.();
 });

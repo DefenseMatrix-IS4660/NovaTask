@@ -234,8 +234,14 @@ export const VoiceProvider = ({ children }) => {
     const text = command.trim();
     if (!text) return;
 
+    // ISP-03 3.6: once signed out, a follow-up left from the session is dropped and the
+    // command goes to the signed-out handling below, which never calls the API
+    if (pendingAction && !isAuthenticated) {
+      setPendingAction(null);
+    }
+
     // Check if there is a pending action (e.g. deletion confirmation or edit details)
-    if (pendingAction) {
+    if (pendingAction && isAuthenticated) {
       const lowerText = text.toLowerCase().trim();
 
       if (pendingAction.type === 'selectTaskToEdit') {

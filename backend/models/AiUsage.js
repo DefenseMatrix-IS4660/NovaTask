@@ -1,8 +1,17 @@
 import mongoose from 'mongoose';
 
-// ISP-03 3.3: one counter document per budget window, shared by every server instance.
-// _id names the window, for example "user:<userId>:day:2026-12-17", "app:day:2026-12-17"
-// or "app:minute:2026-12-17T13:45".
+const AiCallSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true },
+    at: { type: Date, required: true },
+  },
+  { _id: false }
+);
+
+// ISP-03 3.3: budget counters shared by every server instance.
+// Daily counters: one document per day, for example "user:<userId>:day:2026-12-17" and
+// "app:day:2026-12-17". Per-minute budget: one document, "app:minute", holding the Gemini
+// calls reserved in the last 60 seconds (a rolling window).
 export const AiUsageSchema = new mongoose.Schema(
   {
     _id: { type: String, required: true },
@@ -14,6 +23,7 @@ export const AiUsageSchema = new mongoose.Schema(
     user: { type: String, default: null },
     window: { type: String, required: true },
     count: { type: Number, default: 0, min: 0 },
+    calls: { type: [AiCallSchema], default: undefined },
     expiresAt: { type: Date, required: true },
   },
   { timestamps: true, versionKey: false }

@@ -468,6 +468,7 @@ export const processVoiceCommand = async (req, res, next) => {
         ]
       };
 
+      const body = JSON.stringify(payload);
       geminiRequestSent = true;
       // ISP-03 / SR3.7: the key goes in a header, never in the URL
       const response = await fetch(GEMINI_URL, {
@@ -476,7 +477,7 @@ export const processVoiceCommand = async (req, res, next) => {
           'Content-Type': 'application/json',
           'x-goog-api-key': geminiApiKey
         },
-        body: JSON.stringify(payload)
+        body
       });
 
       const data = await response.json();
