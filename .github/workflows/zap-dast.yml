@@ -1,0 +1,137 @@
+# DAST with OWASP ZAP. Starts a throwaway copy of NovaTask inside the pipeline (MongoDB, the
+# API and the built front end) and scans it. Nothing outside the pipeline is scanned.
+# Run it from the Actions tab: "ZAP DAST" > "Run workflow", choosing a baseline (passive) or a
+# full (passive and active attack) scan. Each run uploads the ZAP report (HTML, Markdown, JSON).
+name: ZAP DAST
+
+on:
+  workflow_dispatch:
+    inputs:
+      scan:
+        description: 'baseline = passive checks only; full = passive checks and active attacks'
+        type: choice
+        options: [baseline, full]
+        default: baseline
+  # A change to this workflow runs a trial baseline scan on its pull request
+  pull_request:
+    paths: ['.github/workflows/zap-dast.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  zap:
+    name: ZAP scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      mongodb:
+        image: mongo:7.0
+        ports: ['27017:27017']
+    env:
+      PORT: '5000'
+      CLIENT_URL: http://localhost:4173
+      MONGODB_URI: mongodb://localhost:27017/novatask_zap
+      GOOGLE_CLIENT_ID: zap-scan-placeholder
+      # The test database server used by the unit tests is not needed here
+      MONGOMS_DISABLE_POSTINSTALL: '1'
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Generate one-off signing keys for this run
+        run: |
+          access=$(openssl rand -hex 32)
+          refresh=$(openssl rand -hex 32)
+          echo "::add-mask::$access"
+          echo "::add-mask::$refresh"
+          echo "JWT_ACCESS_SECRET=$access" >> "$GITHUB_ENV"
+          echo "JWT_REFRESH_SECRET=$refresh" >> "$GITHUB_ENV"
+
+      - name: Start the API
+        working-directory: backend
+        run: |
+          npm ci
+          # Production mode for the API only, so the front end build still gets its build tools
+          NODE_ENV=production nohup node server.js > ../backend.log 2>&1 &
+
+      - name: Build and start the front end
+        working-directory: frontend
+        run: |
+          npm ci --legacy-peer-deps
+          npm run build
+          # vite preview forwards /api to the API, as in development
+          nohup npx vite preview --port 4173 --strictPort > ../frontend.log 2>&1 &
+
+      - name: Wait for the app
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:5000/ > /dev/null && curl -sf http://localhost:4173/ > /dev/null; then
+              echo "API and front end are up"
+              exit 0
+            fi
+            sleep 2
+          done
+          cat backend.log frontend.log
+          exit 1
+
+      # ZAP sends this token on every request, so it can test the routes that need sign-in
+      - name: Create a scan user and sign-in token
+        working-directory: backend
+        run: |
+          token=$(node --input-type=module -e "
+            import mongoose from 'mongoose';
+            import User from './models/User.js';
+            import UserSettings from './models/UserSettings.js';
+            import { generateAccessToken } from './utils/jwt.js';
+            await mongoose.connect(process.env.MONGODB_URI);
+            const user = await User.create({ name: 'ZAP Scanner', email: 'zap.scanner@example.com', isVerified: true });
+            await UserSettings.create({ user: user._id });
+            process.stdout.write(generateAccessToken(user));
+            await mongoose.disconnect();
+          ")
+          echo "::add-mask::$token"
+          echo "ZAP_AUTH_HEADER_VALUE=Bearer $token" >> "$GITHUB_ENV"
+
+      - name: ZAP baseline scan (passive)
+        if: github.event_name == 'pull_request' || inputs.scan == 'baseline'
+        uses: zaproxy/action-baseline@v0.15.0
+        env:
+          ZAP_AUTH_HEADER: Authorization
+          ZAP_AUTH_HEADER_SITE: localhost
+        with:
+          target: http://localhost:4173
+          # -j: also crawl with a browser (the front end is a single-page app); -a: include alpha rules
+          cmd_options: '-j -a'
+          allow_issue_writing: false
+          artifact_name: zap-baseline-report
+
+      - name: ZAP full scan (active)
+        if: github.event_name == 'workflow_dispatch' && inputs.scan == 'full'
+        uses: zaproxy/action-full-scan@v0.13.0
+        env:
+          ZAP_AUTH_HEADER: Authorization
+          ZAP_AUTH_HEADER_SITE: localhost
+        with:
+          target: http://localhost:4173
+          cmd_options: '-j -a'
+          allow_issue_writing: false
+          artifact_name: zap-full-report
+
+      - name: Keep the app logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-logs
+          path: |
+            backend.log
+            frontend.log
