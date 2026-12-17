@@ -29,7 +29,6 @@ jobs:
         image: mongo:7.0
         ports: ['27017:27017']
     env:
-      NODE_ENV: production
       PORT: '5000'
       CLIENT_URL: http://localhost:4173
       MONGODB_URI: mongodb://localhost:27017/novatask_zap
@@ -62,7 +61,8 @@ jobs:
         working-directory: backend
         run: |
           npm ci
-          nohup node server.js > ../backend.log 2>&1 &
+          # Production mode for the API only, so the front end build still gets its build tools
+          NODE_ENV=production nohup node server.js > ../backend.log 2>&1 &
 
       - name: Build and start the front end
         working-directory: frontend
