@@ -546,7 +546,8 @@ export const processVoiceCommand = async (req, res, next) => {
         // Gemini was never called, so this request gives back only its own units
         await releaseAiUnits(quota.reservation);
       }
-      console.error('[GEMINI API ERROR]', apiError.message);
+      // Fixed text only: the provider's error message can carry request details (T3-10)
+      console.error('[GEMINI API ERROR] Gemini request failed; using the local parser.');
       // Fallback on request failure
       const localResult = localIntentParser(transcript, context);
       res.status(200).json(localResult);
