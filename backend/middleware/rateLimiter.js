@@ -1,4 +1,5 @@
 import rateLimit from 'express-rate-limit';
+import { MongoRateLimitStore } from './rateLimitStore.js';
 
 export const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
@@ -9,6 +10,8 @@ export const apiLimiter = rateLimit({
   },
   standardHeaders: true,
   legacyHeaders: false,
+  // ISP-03 3.2: one count per client shared by all server instances
+  store: new MongoRateLimitStore({ prefix: 'api:' }),
 });
 
 export const authLimiter = rateLimit({

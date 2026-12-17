@@ -81,12 +81,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/tasks', taskRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/voice', voiceRoutes);
-
-// Support both /api/* and root-level aliases for production deployments
-app.use('/auth', authRoutes);
-app.use('/tasks', taskRoutes);
-app.use('/users', userRoutes);
-app.use('/voice', voiceRoutes);
+// ISP-03 3.2: routes are mounted only under /api so every route passes the same middleware and limiter
 
 // Add a mock social login callback endpoint for testing
 app.post('/api/auth/oauth-mock', async (req, res, next) => {

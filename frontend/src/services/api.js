@@ -54,11 +54,14 @@ api.interceptors.response.use(
         return new Promise((resolve, reject) => {
           failedQueue.push({ resolve, reject });
         })
-          .then((token) => {
-            originalRequest.headers.Authorization = `Bearer ${token}`;
-            return api(originalRequest);
-          })
-          .catch((err) => Promise.reject(err));
+          .then(
+            (token) => {
+              originalRequest.headers.Authorization = `Bearer ${token}`;
+              return api(originalRequest);
+            },
+            // A failed renewal keeps this request's original 401 (ISP-03 3.6)
+            () => Promise.reject(error)
+          );
       }
 
       originalRequest._retry = true;
@@ -87,8 +90,10 @@ api.interceptors.response.use(
         // Log out user (clear local state and redirect)
         localStorage.removeItem('accessToken');
         window.dispatchEvent(new Event('auth_session_expired'));
-        
-        return Promise.reject(refreshError);
+
+        // Reject with the original 401, not the refresh error, so a failed renewal is never
+        // treated as the API being unavailable (ISP-03 3.6)
+        return Promise.reject(error);
       }
     }
 
