@@ -296,7 +296,7 @@ export const localIntentParser = (text, context) => {
   };
 };
 
-function handleCandidate(req, res, data) {
+function handleCandidate(user, input, res, data) {
   if (!Array.isArray(data.candidates) || data.candidates.length !== 1) return rejectVoice(res);
   const parts = data.candidates[0]?.content?.parts;
   if (!Array.isArray(parts) || parts.length !== 1) return rejectVoice(res);
@@ -306,7 +306,7 @@ function handleCandidate(req, res, data) {
     if (Object.keys(part.functionCall).some(key => !['name', 'args', 'id'].includes(key))) {
       return rejectVoice(res, name);
     }
-    return propose(req, res, { action: name, parameters: args });
+    return propose(user, input, res, { action: name, parameters: args });
   }
   if (typeof part?.text === 'string' && !Object.hasOwn(part, 'functionCall')) {
     return res.json({ action: 'none', parameters: {}, response: part.text.trim() });
@@ -324,7 +324,7 @@ export const processVoiceCommand = async (req, res, next) => {
     const { transcript, context } = input.data;
     const local = () => {
       const intent = localIntentParser(transcript, context);
-      return intent.action === 'none' ? res.json(intent) : propose(req, res, intent);
+      return intent.action === 'none' ? res.json(intent) : propose(req.user._id, input.data, res, intent);
     };
     const geminiApiKey = process.env.GEMINI_API_KEY;
 
@@ -503,7 +503,7 @@ export const processVoiceCommand = async (req, res, next) => {
         throw new Error('Provider unavailable');
       }
 
-      return handleCandidate(req, res, data);
+      return handleCandidate(req.user._id, input.data, res, data);
     } catch (apiError) {
       if (!geminiRequestSent) {
         // Gemini was never called, so this request gives back only its own units

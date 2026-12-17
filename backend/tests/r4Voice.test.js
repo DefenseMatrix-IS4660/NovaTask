@@ -250,3 +250,67 @@ test('T14: ISP-04 records only allowed action and decision values', async t => {
   assert.deepEqual(log.mock.calls.map(entry => entry.arguments),
     expected.map(([action, decision]) => ['[ISP-04]', { action, decision }]));
 });
+
+test('S5147: reject non-scalar IDs, operators and unexpected fields before task lookup', async t => {
+  const lookup = t.mock.method(Task, 'find');
+  const taskTitle = task.title;
+  const invalidIds = [
+    { $ne: null }, { $in: [task.id] }, [task.id], null, 42, '', 'z'.repeat(24),
+    task.id.slice(1), task.id + '0', task.id + '\n',
+  ];
+  for (const context of [
+    ...invalidIds.map(taskId => ({ taskId, taskTitle })),
+    { taskTitle: { $regex: '.*' } }, { taskTitle, $or: [] },
+    { taskTitle, 'taskId.$ne': null }, { taskTitle, user: other.id },
+  ]) {
+    const result = await post('process', { transcript: 'delete Report', context });
+    assert.equal(result.status, 400);
+  }
+  for (const args of [
+    { taskTitle: { $regex: '.*' } }, { taskTitle: [taskTitle] },
+    { taskTitle, _id: task.id }, { taskTitle, $where: 'invalid' },
+  ]) assert.equal((await call('deleteTask', args)).status, 400);
+  assert.equal(lookup.mock.callCount(), 0);
+  assert.equal(await Pending.countDocuments(), 0);
+});
+
+test('S5147: only typed IDs and literal titles reach the owner-scoped filter', async t => {
+  const taskTitle = '$ne.*[Report]';
+  await Task.findByIdAndUpdate(task.id, { title: taskTitle });
+  const foreign = await Task.create({ title: taskTitle, user: other });
+  const lookup = t.mock.method(Task, 'find');
+  const args = { taskTitle };
+  const denied = await call('deleteTask', args, { taskTitle, taskId: foreign.id });
+  assert.equal(denied.status, 404);
+  const selected = await call('deleteTask', args, { taskTitle, taskId: task.id.toUpperCase() });
+  assert.equal(selected.data.taskId, task.id);
+  const filter = lookup.mock.calls[1].arguments[0];
+  assert.deepEqual(filter, { user: owner._id, title: { $eq: taskTitle }, _id: task._id });
+  assert.ok(filter._id instanceof mongoose.Types.ObjectId);
+  assert.equal((await call('deleteTask', args)).data.taskId, task.id);
+  assert.deepEqual(lookup.mock.calls[2].arguments[0], { user: owner._id, title: { $eq: taskTitle } });
+  assert.equal(await Task.countDocuments(), 2);
+});
+
+test('S5147: local parser and decision routes use validated ObjectIds', async t => {
+  const lookup = t.mock.method(Task, 'find');
+  const claim = t.mock.method(Pending, 'findOneAndUpdate');
+  delete process.env.GEMINI_API_KEY;
+  try {
+    const context = { taskId: task.id, taskTitle: task.title };
+    const { data } = await post('process', { transcript: 'change priority to high', context });
+    assert.equal(data.taskId, task.id);
+    assert.ok(lookup.mock.calls[0].arguments[0]._id instanceof mongoose.Types.ObjectId);
+    assert.equal((await confirm('invalid')).status, 400);
+    assert.equal((await post(data.pendingId + '/cancel', { $set: { used: false } })).status, 400);
+    assert.equal(claim.mock.callCount(), 0);
+    assert.equal((await confirm(data.pendingId)).status, 200);
+    const filter = claim.mock.calls[0].arguments[0];
+    assert.ok(filter._id instanceof mongoose.Types.ObjectId);
+    assert.equal(filter._id.toHexString(), data.pendingId);
+    assert.deepEqual(filter.user, owner._id);
+    assert.equal((await Task.findById(task.id)).priority, 'high');
+  } finally {
+    process.env.GEMINI_API_KEY = 'mock';
+  }
+});

@@ -6,7 +6,8 @@ import { createTaskSchema } from '../validators/taskValidator.js';
 import { createTask, updateTask, deleteTask } from './taskController.js';
 
 const title = z.string().trim().min(1).max(100);
-const id = z.string().regex(/^[a-f\d]{24}$/i);
+const objectId = z.string().length(24).regex(/^[a-f\d]{24}$/i)
+  .transform(value => new mongoose.Types.ObjectId(value));
 const empty = z.object({}).strict();
 const target = empty.extend({ taskTitle: title });
 const fields = {
@@ -19,7 +20,7 @@ const fields = {
 
 export const voiceInput = empty.extend({
   transcript: z.string().trim().min(1).max(4000),
-  context: empty.extend({ taskId: id.optional(), taskTitle: title }).optional(),
+  context: empty.extend({ taskId: objectId.optional(), taskTitle: title }).optional(),
 });
 
 const schemas = new Map(Object.entries({
@@ -54,10 +55,16 @@ const messages = {
   askSelectTaskToDelete: 'Which task would you like to delete?',
 };
 
-async function resolveTarget(user, taskTitle, context) {
-  const query = { user, title: taskTitle };
-  if (context?.taskId) query._id = context.taskId;
-  return Task.find(query).collation({ locale: 'en', strength: 2 }).select('title').limit(2).lean();
+function resolveTarget(user, taskTitle, taskId) {
+  // Only validated scalar values and server-defined equality predicates reach MongoDB.
+  if (taskId !== undefined && !(taskId instanceof mongoose.Types.ObjectId)) {
+    throw new TypeError('Invalid task identifier');
+  }
+  const literalTitle = title.parse(taskTitle);
+  const filter = taskId === undefined
+    ? { user, title: { $eq: literalTitle } }
+    : { user, title: { $eq: literalTitle }, _id: taskId };
+  return Task.find(filter).collation({ locale: 'en', strength: 2 }).select('title').limit(2).lean();
 }
 
 // Constrain explicit date edits independently of the provider's chosen tool.
@@ -79,21 +86,21 @@ async function storeProposal(res, user, action, parameters, taskId) {
   });
 }
 
-export async function propose(req, res, intent) {
+export async function propose(user, input, res, intent) {
   const action = intent.action === 'askDeleteConfirmation' ? 'deleteTask' : intent.action;
   const parsed = schemas.get(action)?.safeParse(intent.parameters);
   if (!parsed?.success) return rejectVoice(res, action);
   const parameters = parsed.data;
-  if (!matchesRequest(req.body, action, parameters)) return rejectVoice(res, action);
-  const user = req.user._id;
+  if (!matchesRequest(input, action, parameters)) return rejectVoice(res, action);
   try {
     if (action === 'navigatePage' || (Object.hasOwn(messages, action) && action !== 'askEditDetails')) {
       return res.json({ action, parameters, response: messages[action] ?? 'Opening ' + parameters.page + '.' });
     }
     if (mongoose.connection.readyState !== 1) return rejectVoice(res, action, 503);
+    if (!(user instanceof mongoose.Types.ObjectId)) return rejectVoice(res, action, 403);
     let task;
     if (parameters.taskTitle) {
-      const matches = await resolveTarget(user, parameters.taskTitle, req.body.context);
+      const matches = await resolveTarget(user, parameters.taskTitle, input.context?.taskId);
       if (!matches.length) return rejectVoice(res, action, 404);
       if (matches.length > 1) {
         audit(action, 'ambiguous');
@@ -136,11 +143,13 @@ export const decide = (cancel) => async (req, res) => {
   let action;
   try {
     if (!req.is('application/json')) return rejectVoice(res, action, 415);
-    if (!id.safeParse(req.params.id).success || !empty.safeParse(req.body).success || Object.keys(req.query).length) {
+    const pendingId = objectId.safeParse(req.params.id);
+    if (!pendingId.success || !empty.safeParse(req.body).success || Object.keys(req.query).length) {
       return rejectVoice(res, action);
     }
     if (mongoose.connection.readyState !== 1) return rejectVoice(res, action, 503);
-    const owner = { _id: req.params.id, user: req.user._id };
+    if (!(req.user._id instanceof mongoose.Types.ObjectId)) return rejectVoice(res, action, 403);
+    const owner = { _id: pendingId.data, user: req.user._id };
     const pending = await PendingAction.findOneAndUpdate(
       { ...owner, used: false, expiresAt: { $gt: new Date() } },
       { $set: { used: true } }, { new: true }
