@@ -10,6 +10,11 @@ export const findUserByEmail = async (email) => {
   return users.find(u => u.email.toLowerCase() === email.toLowerCase()) || null;
 };
 
+export const findUserByGoogleId = async (googleId) => {
+  if (!googleId) return null;
+  return users.find(u => u.googleId === googleId) || null;
+};
+
 export const findUserById = async (id) => {
   return users.find(u => u._id === id.toString()) || null;
 };

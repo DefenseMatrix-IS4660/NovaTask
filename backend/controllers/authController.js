@@ -9,6 +9,7 @@ import ActivityLog from '../models/ActivityLog.js';
 import Notification from '../models/Notification.js';
 import * as mockStore from '../utils/mockStore.js';
 import { sendEmail } from '../utils/email.js';
+import { recordSecurityEvent } from '../utils/securityEvent.js';
 
 // Helper to generate 6-digit OTP securely
 const generateOTP = () => crypto.randomInt(100000, 1000000).toString();
@@ -195,43 +196,80 @@ export const verifyOtp = async (req, res, next) => {
 // @access  Public
 export const refresh = async (req, res, next) => {
   try {
-    const refreshToken = req.cookies.refreshToken || req.body.refreshToken;
-    const isDbConnected = mongoose.connection.readyState === 1;
+    if (mongoose.connection.readyState !== 1) {
+      await recordSecurityEvent({
+        eventType: 'token_refresh_failure',
+        reason: 'db_unavailable',
+        route: '/api/auth/refresh',
+      });
+      return next(new ErrorResponse('Authentication service temporarily unavailable', 503));
+    }
 
-    if (!refreshToken) {
+    const refreshToken = req.cookies?.refreshToken || req.body?.refreshToken;
+    if (!refreshToken || typeof refreshToken !== 'string') {
+      await recordSecurityEvent({
+        eventType: 'token_refresh_failure',
+        reason: 'missing_token',
+        route: '/api/auth/refresh',
+      });
       return next(new ErrorResponse('No refresh token provided', 401));
     }
 
     const decoded = verifyRefreshToken(refreshToken);
-    if (!decoded) {
+    if (!decoded || !mongoose.Types.ObjectId.isValid(decoded.id)) {
+      await recordSecurityEvent({
+        eventType: 'token_refresh_failure',
+        reason: 'invalid_token',
+        userId: decoded?.id,
+        route: '/api/auth/refresh',
+      });
       return next(new ErrorResponse('Invalid refresh token', 401));
     }
 
-    let user;
-    if (isDbConnected && mongoose.Types.ObjectId.isValid(decoded.id)) {
-      user = await User.findById(decoded.id);
-    } else {
-      user = await mockStore.findUserById(decoded.id);
-    }
+    const oldHash = hashToken(refreshToken);
+    const newRefreshToken = generateRefreshToken({ _id: decoded.id });
+    const newHash = hashToken(newRefreshToken);
 
-    if (!user || !user.refreshTokens.includes(hashToken(refreshToken))) {
+    // Replace the old refresh token hash atomically in one conditional update
+    const updatedUser = await User.findOneAndUpdate(
+      { _id: decoded.id, refreshTokens: oldHash },
+      [
+        {
+          $set: {
+            refreshTokens: {
+              $slice: [
+                {
+                  $concatArrays: [
+                    {
+                      $filter: {
+                        input: { $ifNull: ['$refreshTokens', []] },
+                        as: 'tokenHash',
+                        cond: { $ne: ['$$tokenHash', oldHash] },
+                      },
+                    },
+                    [newHash],
+                  ],
+                },
+                -5,
+              ],
+            },
+          },
+        },
+      ],
+      { new: true }
+    );
+
+    if (!updatedUser) {
+      await recordSecurityEvent({
+        eventType: 'token_refresh_failure',
+        reason: 'token_not_active',
+        userId: decoded.id,
+        route: '/api/auth/refresh',
+      });
       return next(new ErrorResponse('Token is not active or user not found', 401));
     }
 
-    const newAccessToken = generateAccessToken(user);
-    const newRefreshToken = generateRefreshToken(user);
-
-    user.refreshTokens = user.refreshTokens.filter(t => t !== hashToken(refreshToken));
-    user.refreshTokens.push(hashToken(newRefreshToken));
-    if (user.refreshTokens.length > 5) {
-      user.refreshTokens.shift();
-    }
-
-    if (isDbConnected) {
-      await user.save();
-    } else {
-      await mockStore.saveUser(user);
-    }
+    const newAccessToken = generateAccessToken(updatedUser);
 
     res.cookie('refreshToken', newRefreshToken, {
       httpOnly: true,
@@ -245,6 +283,11 @@ export const refresh = async (req, res, next) => {
       accessToken: newAccessToken,
     });
   } catch (error) {
+    await recordSecurityEvent({
+      eventType: 'token_refresh_failure',
+      reason: 'refresh_error',
+      route: '/api/auth/refresh',
+    });
     next(error);
   }
 };
