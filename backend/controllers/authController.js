@@ -18,6 +18,8 @@ const OTP_LOCKOUT_MS = 15 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
 const OTP_RESEND_LIMIT = 5;
 const OTP_RESEND_WINDOW_MS = 60 * 60 * 1000;
+const OTP_SEND_GENERIC_MESSAGE = 'If the account is eligible, a verification code has been sent.';
+const OTP_VERIFY_GENERIC_ERROR = 'Invalid or expired OTP code';
 
 // Generate a cryptographically secure six-digit OTP
 const generateOTP = () => {
@@ -211,7 +213,10 @@ export const register = async (req, res, next) => {
     user = await User.findOne({ email: normalizedEmail });
 
     if (user && user.isVerified) {
-      return next(new ErrorResponse('User already exists and is verified', 400));
+      return res.status(200).json({
+        success: true,
+        message: OTP_SEND_GENERIC_MESSAGE,
+      });
     }
 
     if (!user) {
@@ -241,7 +246,7 @@ export const register = async (req, res, next) => {
     await user.save();
 
     // Send real/Ethereal email containing the verification OTP
-    const emailResult = await sendEmail({
+    await sendEmail({
       email: normalizedEmail,
       subject: 'NovaTask - Verify Your Email',
       html: `
@@ -259,9 +264,7 @@ export const register = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      message: 'Verification OTP sent to email. Please verify to continue.',
-      email: normalizedEmail,
-      previewUrl: emailResult?.previewUrl || undefined,
+      message: OTP_SEND_GENERIC_MESSAGE,
     });
   } catch (error) {
     next(error);
@@ -296,12 +299,12 @@ export const verifyOtp = async (req, res, next) => {
     }
 
     if (!user) {
-      return next(new ErrorResponse('User not found', 404));
+      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
 
     const now = new Date();
     if (user.otpLockedUntil && new Date(user.otpLockedUntil).getTime() > now.getTime()) {
-      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
 
 const isExpired =
@@ -318,7 +321,7 @@ const isCodeMatch = user.otp
       } catch {
         return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
       }
-      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
 
     // Success! Verify user and log in immediately (no password required)
@@ -329,7 +332,7 @@ const isCodeMatch = user.otp
       return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
     if (!consumedUser) {
-      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
     user = consumedUser;
 
@@ -634,7 +637,10 @@ export const loginSendOtp = async (req, res, next) => {
     user = await User.findOne({ email: normalizedEmail });
 
     if (!user) {
-      return next(new ErrorResponse('Account not found with this email', 404));
+      return res.status(200).json({
+        success: true,
+        message: OTP_SEND_GENERIC_MESSAGE,
+      });
     }
 
     let resendClaim;
@@ -659,7 +665,7 @@ user.otp = {
     await user.save();
 
     // Send email via nodemailer
-    const emailResult = await sendEmail({
+    await sendEmail({
       email: normalizedEmail,
       subject: 'NovaTask - Login Verification Code',
       html: `
@@ -677,9 +683,7 @@ user.otp = {
 
     res.status(200).json({
       success: true,
-      message: 'Login OTP verification email sent.',
-      email: normalizedEmail,
-      previewUrl: emailResult?.previewUrl || undefined,
+      message: OTP_SEND_GENERIC_MESSAGE,
     });
   } catch (error) {
     next(error);
@@ -714,12 +718,12 @@ export const loginVerifyOtp = async (req, res, next) => {
     }
 
     if (!user) {
-      return next(new ErrorResponse('User not found', 404));
+      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
 
     const now = new Date();
     if (user.otpLockedUntil && new Date(user.otpLockedUntil).getTime() > now.getTime()) {
-      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
 
     const isExpired = !user.otp?.expiresAt ||
@@ -732,7 +736,7 @@ export const loginVerifyOtp = async (req, res, next) => {
       } catch {
         return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
       }
-      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
 
     // Success! Clear OTP and mark verified (if not already)
@@ -743,7 +747,7 @@ export const loginVerifyOtp = async (req, res, next) => {
       return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
     if (!consumedUser) {
-      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
     user = consumedUser;
 
