@@ -1,3 +1,4 @@
+import { checkedFallback, commandBody, reviewText, decideReview, watchExpiry, followUpFor } from '../utils/voiceReview';
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
@@ -7,13 +8,12 @@ import {
   parseVoiceCommandLocally,
   isVoiceApiUnavailable,
   voiceApiErrorMessage,
-  allowLocalVoiceResult,
 } from '../utils/voiceFallback';
 
 const VoiceContext = createContext(undefined);
 
 export const VoiceProvider = ({ children }) => {
-  const { settings, isAuthenticated } = useAuth();
+  const { settings, isAuthenticated, user, logout } = useAuth();
   const settingsRef = useRef(settings);
   
   useEffect(() => {
@@ -230,244 +230,34 @@ export const VoiceProvider = ({ children }) => {
     }
   };
 
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+  const account = user?._id ?? user?.id;
+  const activeAccount = useRef(account);
+  useEffect(() => {
+    activeAccount.current = account;
+    setPendingAction(null);
+    setVoiceState('ready');
+  }, [account, isAuthenticated]);
+
+  useEffect(() => watchExpiry(pendingAction, busy, () => {
+    setPendingAction(null);
+    setVoiceState('ready');
+    toast.error('Proposal expired. Please repeat your command.');
+  }), [pendingAction, busy]);
+
+  const decideAction = (confirm) => decideReview(confirm, {
+    api, pendingAction, lock, isAuthenticated, logout, toast,
+    setBusy, setVoiceMessage, setPendingAction, setVoiceState,
+    refresh: () => window.dispatchEvent(new CustomEvent('task_created_via_voice')),
+  });
+
   const handleVoiceCommand = async (command) => {
     const text = command.trim();
-    if (!text) return;
-
-    // ISP-03 3.6: once signed out, a follow-up left from the session is dropped and the
-    // command goes to the signed-out handling below, which never calls the API
-    if (pendingAction && !isAuthenticated) {
-      setPendingAction(null);
-    }
-
-    // Check if there is a pending action (e.g. deletion confirmation or edit details)
-    if (pendingAction && isAuthenticated) {
-      const lowerText = text.toLowerCase().trim();
-
-      if (pendingAction.type === 'selectTaskToEdit') {
-        setVoiceState('thinking');
-        setVoiceMessage('Finding task...');
-        try {
-          const tasksRes = await api.get('/tasks');
-          const tasks = tasksRes.data.data;
-          const task = tasks.find(t => 
-            t.title.toLowerCase().includes(lowerText) || 
-            lowerText.includes(t.title.toLowerCase())
-          );
-          if (task) {
-            setPendingAction({ type: 'edit', taskTitle: task.title });
-            const resp = 'What would you like to change?';
-            speak(resp);
-            setVoiceMessage(resp);
-            setVoiceState('listening');
-            setTimeout(() => {
-              try {
-                if (recognitionRef.current) {
-                  recognitionRef.current.stop();
-                  setTimeout(() => {
-                    try {
-                      recognitionRef.current.start();
-                    } catch (e) {}
-                  }, 400);
-                }
-              } catch (e) {}
-            }, 1200);
-          } else {
-            const resp = `Could not find task "${text}". Which task would you like to edit?`;
-            speak(resp);
-            setVoiceMessage(resp);
-            setVoiceState('listening');
-            setTimeout(() => {
-              try {
-                if (recognitionRef.current) {
-                  recognitionRef.current.stop();
-                  setTimeout(() => {
-                    try {
-                      recognitionRef.current.start();
-                    } catch (e) {}
-                  }, 400);
-                }
-              } catch (e) {}
-            }, 1500);
-          }
-        } catch (err) {
-          console.error(err);
-          setPendingAction(null);
-          setVoiceState('ready');
-        }
-        return;
-      }
-
-      if (pendingAction.type === 'selectTaskToDelete') {
-        setVoiceState('thinking');
-        setVoiceMessage('Finding task...');
-        try {
-          const tasksRes = await api.get('/tasks');
-          const tasks = tasksRes.data.data;
-          const task = tasks.find(t => 
-            t.title.toLowerCase().includes(lowerText) || 
-            lowerText.includes(t.title.toLowerCase())
-          );
-          if (task) {
-            setPendingAction({ type: 'delete', taskTitle: task.title });
-            const resp = 'Are you sure need to delete?';
-            speak(resp);
-            setVoiceMessage(resp);
-            setVoiceState('listening');
-            setTimeout(() => {
-              try {
-                if (recognitionRef.current) {
-                  recognitionRef.current.stop();
-                  setTimeout(() => {
-                    try {
-                      recognitionRef.current.start();
-                    } catch (e) {}
-                  }, 400);
-                }
-              } catch (e) {}
-            }, 1200);
-          } else {
-            const resp = `Could not find task "${text}". Which task would you like to delete?`;
-            speak(resp);
-            setVoiceMessage(resp);
-            setVoiceState('listening');
-            setTimeout(() => {
-              try {
-                if (recognitionRef.current) {
-                  recognitionRef.current.stop();
-                  setTimeout(() => {
-                    try {
-                      recognitionRef.current.start();
-                    } catch (e) {}
-                  }, 400);
-                }
-              } catch (e) {}
-            }, 1500);
-          }
-        } catch (err) {
-          console.error(err);
-          setPendingAction(null);
-          setVoiceState('ready');
-        }
-        return;
-      }
-      
-      if (pendingAction.type === 'delete') {
-        if (
-          lowerText.includes('yes') || 
-          lowerText.includes('confirm') || 
-          lowerText.includes('sure') || 
-          lowerText.includes('ok') || 
-          lowerText.includes('do it') ||
-          lowerText === 'y'
-        ) {
-          setVoiceState('thinking');
-          setVoiceMessage(`Deleting task...`);
-          const loadToast = toast.loading('Deleting task...');
-          try {
-            const tasksRes = await api.get('/tasks');
-            const tasks = tasksRes.data.data;
-            const task = tasks.find(t => 
-              t.title.toLowerCase().includes(pendingAction.taskTitle.toLowerCase()) || 
-              pendingAction.taskTitle.toLowerCase().includes(t.title.toLowerCase())
-            );
-            if (task) {
-              await api.delete(`/tasks/${task._id}`);
-              toast.dismiss(loadToast);
-              const msg = `Task "${task.title}" deleted.`;
-              speak(msg);
-              setVoiceMessage(msg);
-              setVoiceState('completed');
-              window.dispatchEvent(new CustomEvent('task_created_via_voice'));
-              toast.success(msg);
-            } else {
-              toast.dismiss(loadToast);
-              const msg = `Task "${pendingAction.taskTitle}" not found.`;
-              speak(msg);
-              setVoiceMessage(msg);
-              setVoiceState('completed');
-            }
-          } catch (err) {
-            toast.dismiss(loadToast);
-            console.error(err);
-            speak('Failed to delete task.');
-            setVoiceMessage('Error deleting task.');
-            setVoiceState('ready');
-          }
-          setPendingAction(null);
-          setTimeout(() => setVoiceState('ready'), 2500);
-        } else {
-          setPendingAction(null);
-          const msg = 'Deletion cancelled.';
-          speak(msg);
-          setVoiceMessage(msg);
-          setVoiceState('completed');
-          setTimeout(() => setVoiceState('ready'), 2500);
-        }
-        return;
-      }
-
-      if (pendingAction.type === 'edit') {
-        setVoiceState('thinking');
-        setVoiceMessage(`Updating task...`);
-        const loadToast = toast.loading('Updating task...');
-        try {
-          const res = await api.post('/voice/process', { 
-            transcript: text,
-            context: { taskTitle: pendingAction.taskTitle }
-          });
-          const { action, parameters, response } = res.data;
-
-          if (action === 'updateTask') {
-            const tasksRes = await api.get('/tasks');
-            const tasks = tasksRes.data.data;
-            const task = tasks.find(t => 
-              t.title.toLowerCase().includes(parameters.taskTitle.toLowerCase()) || 
-              parameters.taskTitle.toLowerCase().includes(t.title.toLowerCase())
-            );
-            if (task) {
-              const updatedData = { [parameters.field]: parameters.value };
-              await api.put(`/tasks/${task._id}`, updatedData);
-              toast.dismiss(loadToast);
-              speak(response);
-              setVoiceMessage(response);
-              setVoiceState('completed');
-              window.dispatchEvent(new CustomEvent('task_created_via_voice'));
-              toast.success(`Task "${task.title}" updated.`);
-            } else {
-              toast.dismiss(loadToast);
-              const msg = `Task "${parameters.taskTitle}" not found.`;
-              speak(msg);
-              setVoiceMessage(msg);
-              setVoiceState('completed');
-            }
-          } else {
-            toast.dismiss(loadToast);
-            speak(response);
-            setVoiceMessage(response);
-            setVoiceState('completed');
-          }
-        } catch (err) {
-          toast.dismiss(loadToast);
-          console.error(err);
-          if (err?.response && !isVoiceApiUnavailable(err)) {
-            // Show the voice API's decision (400, 401 or 429)
-            const msg = voiceApiErrorMessage(err);
-            speak(msg);
-            setVoiceMessage(msg);
-            toast.error(msg);
-          } else {
-            speak('Failed to update task.');
-            setVoiceMessage('Error updating task.');
-          }
-          setVoiceState('ready');
-        }
-        setPendingAction(null);
-        setTimeout(() => setVoiceState('ready'), 2500);
-        return;
-      }
-    }
-
+    if (!text || pendingAction?.pendingId || lock.current) return;
+    lock.current = true;
+    const body = commandBody(text, pendingAction);
+    setPendingAction(null);
     setVoiceState('thinking');
     setVoiceMessage(`Analyzing: "${text}"`);
 
@@ -476,10 +266,11 @@ export const VoiceProvider = ({ children }) => {
       let parsedResult;
       if (!isAuthenticated) {
         // ISP-03 3.6: before sign-in the browser parser only opens the login or registration page
-        parsedResult = allowLocalVoiceResult(parseVoiceCommandLocally(text), { signedIn: false });
+        parsedResult = checkedFallback(parseVoiceCommandLocally(text), false);
       } else {
         try {
-          const res = await api.post('/voice/process', { transcript: text });
+          const res = await api.post('/voice/process', body);
+          if (activeAccount.current !== account) return;
           parsedResult = res.data;
         } catch (error) {
           if (!isVoiceApiUnavailable(error)) {
@@ -493,107 +284,29 @@ export const VoiceProvider = ({ children }) => {
           }
           console.warn('Voice backend unavailable, using local navigation commands only.');
           // Only page navigation runs locally
-          parsedResult = allowLocalVoiceResult(parseVoiceCommandLocally(text), { signedIn: true });
+          parsedResult = checkedFallback(parseVoiceCommandLocally(text), true);
         }
       }
 
       const { action, parameters, response } = parsedResult;
 
-      if (action === 'askDeleteConfirmation') {
+      if (action === 'confirmAction') {
+        const summary = reviewText(parsedResult);
+        setPendingAction({ ...parsedResult, summary });
+        setVoiceState('review');
         setVoiceMessage(response);
         speak(response);
-        setVoiceState('listening');
-        setPendingAction({ type: 'delete', taskTitle: parameters.taskTitle });
-        
-        // Stop current recognition and start clean follow-up session after brief delay
-        setTimeout(() => {
-          try {
-            if (recognitionRef.current) {
-              recognitionRef.current.stop();
-              setTimeout(() => {
-                try {
-                  recognitionRef.current.start();
-                } catch (e) {}
-              }, 400);
-            }
-          } catch (e) {
-            console.warn('Recognition toggle error');
-          }
-        }, 1200);
         return;
       }
 
-      if (action === 'askEditDetails') {
-        setVoiceMessage(response);
-        speak(response);
-        setVoiceState('listening');
-        setPendingAction({ type: 'edit', taskTitle: parameters.taskTitle });
-        
-        // Stop current recognition and start clean follow-up session after brief delay
-        setTimeout(() => {
-          try {
-            if (recognitionRef.current) {
-              recognitionRef.current.stop();
-              setTimeout(() => {
-                try {
-                  recognitionRef.current.start();
-                } catch (e) {}
-              }, 400);
-            }
-          } catch (e) {
-            console.warn('Recognition toggle error');
-          }
-        }, 1200);
-        return;
-      }
-
-      if (action === 'askSelectTaskToEdit') {
-        setVoiceMessage(response);
-        speak(response);
-        setVoiceState('listening');
-        setPendingAction({ type: 'selectTaskToEdit' });
-        
-        setTimeout(() => {
-          try {
-            if (recognitionRef.current) {
-              recognitionRef.current.stop();
-              setTimeout(() => {
-                try {
-                  recognitionRef.current.start();
-                } catch (e) {}
-              }, 400);
-            }
-          } catch (e) {}
-        }, 1200);
-        return;
-      }
-
-      if (action === 'askSelectTaskToDelete') {
-        setVoiceMessage(response);
-        speak(response);
-        setVoiceState('listening');
-        setPendingAction({ type: 'selectTaskToDelete' });
-        
-        setTimeout(() => {
-          try {
-            if (recognitionRef.current) {
-              recognitionRef.current.stop();
-              setTimeout(() => {
-                try {
-                  recognitionRef.current.start();
-                } catch (e) {}
-              }, 400);
-            }
-          } catch (e) {}
-        }, 1200);
-        return;
-      }
+      const followUp = followUpFor(parsedResult);
+      if (followUp) setPendingAction(followUp);
 
       // Speak back the response
       speak(response);
       setVoiceMessage(response);
 
-      const isQuestion = response.trim().endsWith('?');
+      const isQuestion = followUp || response.trim().endsWith('?');
       if (isQuestion) {
         setVoiceState('listening');
         setTimeout(() => {
@@ -627,71 +340,6 @@ export const VoiceProvider = ({ children }) => {
           }
           setVoiceState('ready');
         }, 1500);
-      } else if (action === 'createTask') {
-        // Automatically insert task card using API
-        await api.post('/tasks', {
-          title: parameters.title,
-          description: parameters.description || '',
-          priority: parameters.priority || 'medium',
-          category: parameters.category || 'general'
-        });
-        
-        // Dispatch task list reload event
-        window.dispatchEvent(new CustomEvent('task_created_via_voice'));
-        
-        toast.success(`Task "${parameters.title}" created!`);
-        setTimeout(() => {
-          setVoiceState('ready');
-        }, 1500);
-      } else if (action === 'updateTask') {
-        try {
-          const tasksRes = await api.get('/tasks');
-          const tasks = tasksRes.data.data;
-          const task = tasks.find(t => 
-            t.title.toLowerCase().includes(parameters.taskTitle.toLowerCase()) || 
-            parameters.taskTitle.toLowerCase().includes(t.title.toLowerCase())
-          );
-          if (task) {
-            const updatedData = { [parameters.field]: parameters.value };
-            await api.put(`/tasks/${task._id}`, updatedData);
-            window.dispatchEvent(new CustomEvent('task_created_via_voice'));
-            toast.success(`Task "${task.title}" updated.`);
-          } else {
-            const msg = `Task "${parameters.taskTitle}" not found.`;
-            setVoiceMessage(msg);
-            speak(msg);
-          }
-        } catch (err) {
-          console.error(err);
-          toast.error('Failed to update task.');
-        }
-        setTimeout(() => {
-          setVoiceState('ready');
-        }, 1500);
-      } else if (action === 'deleteTask') {
-        try {
-          const tasksRes = await api.get('/tasks');
-          const tasks = tasksRes.data.data;
-          const task = tasks.find(t => 
-            t.title.toLowerCase().includes(parameters.taskTitle.toLowerCase()) || 
-            parameters.taskTitle.toLowerCase().includes(t.title.toLowerCase())
-          );
-          if (task) {
-            await api.delete(`/tasks/${task._id}`);
-            window.dispatchEvent(new CustomEvent('task_created_via_voice'));
-            toast.success(`Task "${task.title}" deleted.`);
-          } else {
-            const msg = `Task "${parameters.taskTitle}" not found.`;
-            setVoiceMessage(msg);
-            speak(msg);
-          }
-        } catch (err) {
-          console.error(err);
-          toast.error('Failed to delete task.');
-        }
-        setTimeout(() => {
-          setVoiceState('ready');
-        }, 1500);
       } else if (action === 'loginOAuth') {
         const provider = parameters.provider;
         setTimeout(() => {
@@ -703,11 +351,6 @@ export const VoiceProvider = ({ children }) => {
           window.dispatchEvent(new Event('voice_login_email'));
           setVoiceState('ready');
         }, 1200);
-      } else if (action === 'logout') {
-        setTimeout(() => {
-          window.dispatchEvent(new Event('auth_session_expired'));
-          setVoiceState('ready');
-        }, 1500);
       } else if (action === 'openTaskModal') {
         navigate('/dashboard/tasks?create=true');
         setTimeout(() => {
@@ -728,6 +371,8 @@ export const VoiceProvider = ({ children }) => {
       speak('Failed to process command.');
       setVoiceMessage('Error processing voice query.');
       setVoiceState('ready');
+    } finally {
+      lock.current = false;
     }
   };
 
@@ -744,7 +389,7 @@ export const VoiceProvider = ({ children }) => {
         voiceState,
         transcript,
         voiceMessage,
-        pendingAction,
+        pendingAction, busy, decideAction,
         handleVoiceCommand,
         startListening,
         stopListening,
