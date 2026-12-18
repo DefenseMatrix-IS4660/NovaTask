@@ -1,49 +1,104 @@
 import mongoose from 'mongoose';
 import Task from '../models/Task.js';
 import { ErrorResponse } from '../middleware/errorMiddleware.js';
-import { createTaskSchema, updateTaskSchema } from '../validators/taskValidator.js';
+import {
+  createTaskSchema,
+  updateTaskSchema,
+  taskQuerySchema,
+  taskIdSchema,
+  bulkTasksSchema,
+  escapeRegex,
+  MAX_TASK_PAGE_SIZE,
+} from '../validators/taskValidator.js';
 import ActivityLog from '../models/ActivityLog.js';
 import * as mockStore from '../utils/mockStore.js';
 
-// @desc    Get all user tasks (with search, priority/category/status filters)
+const formatZodError = (error) => error.errors.map((err) => err.message).join(', ');
+
+const toObjectId = (value) => {
+  const parsed = taskIdSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+};
+
+// @desc    Get all user tasks (with search, priority/category/status filters, and pagination)
 // @route   GET /api/tasks
 // @access  Private
 export const getTasks = async (req, res, next) => {
   try {
-    const { status, priority, category, search } = req.query;
+    const queryValidation = taskQuerySchema.safeParse(req.query);
+    if (!queryValidation.success) {
+      return next(new ErrorResponse(formatZodError(queryValidation.error), 400));
+    }
+
+    const {
+      status,
+      priority,
+      category,
+      search,
+      page = 1,
+      limit = MAX_TASK_PAGE_SIZE,
+    } = queryValidation.data;
+    const skip = (page - 1) * limit;
     const isDbConnected = mongoose.connection.readyState === 1;
 
     let tasks;
+    let total;
 
     if (isDbConnected) {
-      const query = {
-        $or: [
-          { user: req.user._id },
-          { "assignee.email": { $regex: `^${req.user.email}$`, $options: 'i' } },
-          { "assignees.email": { $regex: `^${req.user.email}$`, $options: 'i' } }
-        ]
-      };
-      if (status) query.status = status;
-      if (priority) query.priority = priority;
-      if (category) query.category = category;
+      const userId = toObjectId(req.user._id);
+      if (!userId) {
+        return next(new ErrorResponse('Invalid user identifier', 403));
+      }
+
+      const normalizedEmail = typeof req.user.email === 'string' ? req.user.email.trim().toLowerCase() : '';
+      const query = normalizedEmail
+        ? {
+            $or: [
+              { user: { $eq: userId } },
+              { 'assignee.email': { $eq: normalizedEmail } },
+              { 'assignees.email': { $eq: normalizedEmail } },
+            ],
+          }
+        : { user: { $eq: userId } };
+
+      if (status) query.status = { $eq: status };
+      if (priority) query.priority = { $eq: priority };
+      if (category) query.category = { $eq: category };
       if (search) {
+        const escapedSearch = escapeRegex(search);
         query.$and = [
           {
             $or: [
-              { title: { $regex: search, $options: 'i' } },
-              { description: { $regex: search, $options: 'i' } },
-            ]
-          }
+              { title: { $regex: escapedSearch, $options: 'i' } },
+              { description: { $regex: escapedSearch, $options: 'i' } },
+            ],
+          },
         ];
       }
-      tasks = await Task.find(query).sort({ position: 1, createdAt: -1 });
+
+      [tasks, total] = await Promise.all([
+        Task.find(query)
+          .sort({ position: 1, createdAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .maxTimeMS(2000),
+        Task.countDocuments(query).maxTimeMS(2000),
+      ]);
     } else {
-      tasks = await mockStore.getTasks(req.user._id, { status, priority, category, search });
+      const allTasks = await mockStore.getTasks(req.user._id, { status, priority, category, search });
+      total = allTasks.length;
+      tasks = allTasks.slice(skip, skip + limit);
     }
+
+    const totalPages = Math.max(1, Math.ceil(total / limit));
 
     res.status(200).json({
       success: true,
       count: tasks.length,
+      total,
+      page,
+      limit,
+      totalPages,
       data: tasks,
     });
   } catch (error) {
@@ -58,23 +113,30 @@ export const createTask = async (req, res, next) => {
   try {
     const validation = createTaskSchema.safeParse(req.body);
     if (!validation.success) {
-      const errorMsg = validation.error.errors.map(err => err.message).join(', ');
-      return next(new ErrorResponse(errorMsg, 400));
+      return next(new ErrorResponse(formatZodError(validation.error), 400));
     }
 
     const isDbConnected = mongoose.connection.readyState === 1;
     let task;
 
     if (isDbConnected) {
+      const userId = toObjectId(req.user._id);
+      if (!userId) {
+        return next(new ErrorResponse('Invalid user identifier', 403));
+      }
+
       const taskStatus = validation.data.status || 'todo';
-      const taskCount = await Task.countDocuments({ user: req.user._id, status: taskStatus });
+      const taskCount = await Task.countDocuments({
+        user: { $eq: userId },
+        status: { $eq: taskStatus },
+      });
       task = await Task.create({
         ...validation.data,
-        user: req.user._id,
+        user: userId,
         position: validation.data.position ?? taskCount,
       });
       await ActivityLog.create({
-        user: req.user._id,
+        user: userId,
         action: 'task_create',
         details: `Created task "${task.title}"`,
         metadata: { taskId: task._id },
@@ -98,17 +160,28 @@ export const createTask = async (req, res, next) => {
 // @access  Private
 export const updateTask = async (req, res, next) => {
   try {
+    const idValidation = taskIdSchema.safeParse(req.params.id);
+    if (!idValidation.success) {
+      return next(new ErrorResponse('Invalid task ID', 400));
+    }
+
     const validation = updateTaskSchema.safeParse(req.body);
     if (!validation.success) {
-      const errorMsg = validation.error.errors.map(err => err.message).join(', ');
-      return next(new ErrorResponse(errorMsg, 400));
+      return next(new ErrorResponse(formatZodError(validation.error), 400));
     }
 
     const isDbConnected = mongoose.connection.readyState === 1;
     let task;
 
     if (isDbConnected) {
-      task = await Task.findOne({ _id: req.params.id, user: req.user._id });
+      const userId = toObjectId(req.user._id);
+      if (!userId) {
+        return next(new ErrorResponse('Invalid user identifier', 403));
+      }
+      const taskId = idValidation.data;
+      const filter = { _id: { $eq: taskId }, user: { $eq: userId } };
+
+      task = await Task.findOne(filter);
       if (!task) {
         return next(new ErrorResponse('Task not found', 404));
       }
@@ -117,34 +190,34 @@ export const updateTask = async (req, res, next) => {
       const oldStatus = task.status;
 
       task = await Task.findOneAndUpdate(
-        { _id: req.params.id, user: req.user._id },
+        filter,
         { $set: validation.data },
         { new: true, runValidators: true }
       );
 
       if (!task) return next(new ErrorResponse('Task not found', 404));
       if (statusChanged) {
-        const oldColTasks = await Task.find({ user: req.user._id, status: oldStatus }).sort({ position: 1 });
+        const oldColTasks = await Task.find({ user: { $eq: userId }, status: { $eq: oldStatus } }).sort({ position: 1 });
         for (let i = 0; i < oldColTasks.length; i++) {
           oldColTasks[i].position = i;
           await oldColTasks[i].save();
         }
 
         if (validation.data.position === undefined) {
-          const newColCount = await Task.countDocuments({ user: req.user._id, status: task.status });
+          const newColCount = await Task.countDocuments({ user: { $eq: userId }, status: { $eq: task.status } });
           task.position = Math.max(0, newColCount - 1);
           await task.save();
         }
       }
 
       await ActivityLog.create({
-        user: req.user._id,
+        user: userId,
         action: 'task_update',
         details: `Updated task "${task.title}"`,
         metadata: { taskId: task._id, fields: Object.keys(validation.data) },
       });
     } else {
-      task = await mockStore.updateTask(req.params.id, validation.data, req.user._id);
+      task = await mockStore.updateTask(idValidation.data.toString(), validation.data, req.user._id);
       if (!task) {
         return next(new ErrorResponse('Task not found', 404));
       }
@@ -165,32 +238,45 @@ export const updateTask = async (req, res, next) => {
 // @access  Private
 export const deleteTask = async (req, res, next) => {
   try {
+    const idValidation = taskIdSchema.safeParse(req.params.id);
+    if (!idValidation.success) {
+      return next(new ErrorResponse('Invalid task ID', 400));
+    }
+
     const isDbConnected = mongoose.connection.readyState === 1;
 
     if (isDbConnected) {
-      const task = await Task.findOneAndDelete({ _id: req.params.id, user: req.user._id });
+      const userId = toObjectId(req.user._id);
+      if (!userId) {
+        return next(new ErrorResponse('Invalid user identifier', 403));
+      }
+
+      const task = await Task.findOneAndDelete({
+        _id: { $eq: idValidation.data },
+        user: { $eq: userId },
+      });
       if (!task) {
         return next(new ErrorResponse('Task not found', 404));
       }
 
-      const colTasks = await Task.find({ user: req.user._id, status: task.status }).sort({ position: 1 });
+      const colTasks = await Task.find({ user: { $eq: userId }, status: { $eq: task.status } }).sort({ position: 1 });
       for (let i = 0; i < colTasks.length; i++) {
         colTasks[i].position = i;
         await colTasks[i].save();
       }
 
       await ActivityLog.create({
-        user: req.user._id,
+        user: userId,
         action: 'task_delete',
         details: `Deleted task "${task.title}"`,
         metadata: { title: task.title },
       });
     } else {
-      const deleted = await mockStore.deleteTask(req.params.id, req.user._id);
+      const deleted = await mockStore.deleteTask(idValidation.data.toString(), req.user._id);
       if (!deleted) {
         return next(new ErrorResponse('Task not found', 404));
       }
-      await mockStore.createActivity(req.user._id, 'task_delete', `Deleted task ID ${req.params.id}`);
+      await mockStore.createActivity(req.user._id, 'task_delete', `Deleted task ID ${idValidation.data.toString()}`);
     }
 
     res.status(200).json({
@@ -207,28 +293,40 @@ export const deleteTask = async (req, res, next) => {
 // @access  Private
 export const bulkTasksAction = async (req, res, next) => {
   try {
-    const { ids, action, value } = req.body;
-    const isDbConnected = mongoose.connection.readyState === 1;
-
-    if (!ids || !Array.isArray(ids) || ids.length === 0) {
-      return next(new ErrorResponse('Task IDs are required', 400));
+    const validation = bulkTasksSchema.safeParse(req.body);
+    if (!validation.success) {
+      return next(new ErrorResponse(formatZodError(validation.error), 400));
     }
 
+    const { ids, action, value } = validation.data;
+    const isDbConnected = mongoose.connection.readyState === 1;
+
     if (isDbConnected) {
+      const userId = toObjectId(req.user._id);
+      if (!userId) {
+        return next(new ErrorResponse('Invalid user identifier', 403));
+      }
+      const objectIds = ids.map((id) => new mongoose.Types.ObjectId(id));
+      const filter = { _id: { $in: objectIds }, user: { $eq: userId } };
+
       if (action === 'delete') {
-        await Task.deleteMany({ _id: { $in: ids }, user: req.user._id });
+        await Task.deleteMany(filter);
         await ActivityLog.create({
-          user: req.user._id,
+          user: userId,
           action: 'task_delete',
-          details: `Bulk deleted ${ids.length} tasks`,
+          details: `Bulk deleted ${objectIds.length} tasks`,
         });
       } else {
-        const updateField = action === 'update_status' ? { status: value } : action === 'update_priority' ? { priority: value } : { category: value };
-        await Task.updateMany({ _id: { $in: ids }, user: req.user._id }, { $set: updateField });
+        const updateField = action === 'update_status'
+          ? { status: value }
+          : action === 'update_priority'
+            ? { priority: value }
+            : { category: value };
+        await Task.updateMany(filter, { $set: updateField });
         await ActivityLog.create({
-          user: req.user._id,
+          user: userId,
           action: 'task_bulk_update',
-          details: `Bulk updated ${ids.length} tasks: ${action} = ${value}`,
+          details: `Bulk updated ${objectIds.length} tasks: ${action} = ${value}`,
         });
       }
     } else {

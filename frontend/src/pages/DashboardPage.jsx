@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import api from '../services/api';
+import { fetchAllTasks } from '../utils/taskPagination';
 import { slideUp, staggerContainer } from '../animations/motion';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -55,11 +56,11 @@ const DashboardPage = () => {
 
   const fetchDashboardData = async () => {
     try {
-      const [tasksRes, activitiesRes] = await Promise.all([
-        api.get('/tasks'),
+      const [tasksList, activitiesRes] = await Promise.all([
+        fetchAllTasks(api),
         api.get('/users/activities')
       ]);
-      setTasks(tasksRes.data.data || []);
+      setTasks(tasksList);
       setActivities(activitiesRes.data.data || []);
     } catch (e) {
       console.error('Failed to load dashboard data');
