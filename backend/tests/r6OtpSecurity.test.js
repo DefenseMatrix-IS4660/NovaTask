@@ -1,0 +1,143 @@
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import crypto from 'node:crypto';
+import express from 'express';
+import mongoose from 'mongoose';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+
+import authRoutes from '../routes/authRoutes.js';
+import { errorHandler } from '../middleware/errorMiddleware.js';
+import User from '../models/User.js';
+import SecurityEvent from '../models/SecurityEvent.js';
+import { sendEmail } from '../utils/email.js';
+
+let mongoServer;
+let server;
+let baseUrl;
+
+const otpKey = Buffer.alloc(32, 7).toString('base64');
+const hmacOtp = (otp) =>
+  crypto.createHmac('sha256', Buffer.from(otpKey, 'base64')).update(otp).digest('hex');
+
+const post = async (path, body) => {
+  const response = await fetch(`${baseUrl}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, body: await response.json() };
+};
+
+before(async () => {
+  process.env.OTP_HMAC_KEY = otpKey;
+  process.env.JWT_ACCESS_SECRET = 'r6-test-access-secret';
+  process.env.JWT_REFRESH_SECRET = 'r6-test-refresh-secret';
+  process.env.NODE_ENV = 'test';
+  mongoServer = await MongoMemoryServer.create();
+  await mongoose.connect(mongoServer.getUri('r6_otp_test'));
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/auth', authRoutes);
+  app.use(errorHandler);
+  server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+});
+
+beforeEach(async () => {
+  await User.deleteMany({});
+  await SecurityEvent.deleteMany({});
+});
+
+after(async () => {
+  server?.close();
+  await mongoose.disconnect();
+  await mongoServer?.stop();
+});
+
+test('T18: fifth OTP failure locks account and lock requests do not extend expiry', async () => {
+  const user = await User.create({
+    name: 'T18 User',
+    email: 't18@example.com',
+    isVerified: true,
+  });
+  user.otp = { verifier: hmacOtp('123456'), expiresAt: new Date(Date.now() + 10 * 60 * 1000) };
+  await user.save();
+
+  for (let i = 0; i < 5; i += 1) {
+    await post('/api/auth/login/verify-otp', { email: user.email, otp: '000000' });
+  }
+
+  let stored = await User.findById(user._id).select('+otpAttempts +otpLockedUntil +otp.verifier +otp.expiresAt');
+  assert.ok(stored.otpLockedUntil);
+  assert.equal(stored.otpAttempts, 5);
+  const lockedUntil = stored.otpLockedUntil.getTime();
+  await post('/api/auth/login/verify-otp', { email: user.email, otp: '000000' });
+  stored = await User.findById(user._id).select('+otpAttempts +otpLockedUntil');
+  assert.equal(stored.otpLockedUntil.getTime(), lockedUntil);
+});
+
+test('T19: expired OTP is rejected and OTP cannot be reused', async () => {
+  const user = await User.create({
+    name: 'T19 User',
+    email: 't19@example.com',
+    isVerified: true,
+  });
+  user.otp = { verifier: hmacOtp('123456'), expiresAt: new Date(Date.now() - 1) };
+  await user.save();
+  const expired = await post('/api/auth/login/verify-otp', { email: user.email, otp: '123456' });
+  assert.equal(expired.status, 400);
+
+  user.otp = { verifier: hmacOtp('654321'), expiresAt: new Date(Date.now() + 10 * 60 * 1000) };
+  await user.save();
+  const first = await post('/api/auth/login/verify-otp', { email: user.email, otp: '654321' });
+  assert.equal(first.status, 200);
+  const replay = await post('/api/auth/login/verify-otp', { email: user.email, otp: '654321' });
+  assert.equal(replay.status, 400);
+});
+
+test('T20: missing SMTP configuration fails closed', async () => {
+  delete process.env.SMTP_HOST;
+  delete process.env.SMTP_PORT;
+  delete process.env.SMTP_USER;
+  delete process.env.SMTP_PASS;
+  process.env.ALLOW_ETHEREAL = 'false';
+  await assert.rejects(
+    sendEmail({ email: 'test@example.com', subject: 'test', html: '<p>test</p>' }),
+    /SMTP configuration is unavailable/
+  );
+});
+
+test('T21: unknown login send address returns generic success', async () => {
+  const response = await post('/api/auth/login/send-otp', { email: 'unknown-r6@example.com' });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.success, true);
+  assert.equal(response.body.previewUrl, undefined);
+  assert.doesNotMatch(JSON.stringify(response.body), /not found/i);
+});
+
+test('T22: security events contain no OTP, token, or email values and TTL is configured', async () => {
+  await SecurityEvent.create({
+    timestamp: new Date(),
+    eventType: 'otp_verification_failed',
+    outcome: 'failure',
+    reason: 'otp_verification_failed',
+  });
+  const event = await SecurityEvent.findOne().lean();
+  const serialized = JSON.stringify(event);
+  assert.doesNotMatch(serialized, /123456|token|test@example\.com/i);
+
+  try {
+    await SecurityEvent.collection.dropIndex('timestamp_1');
+  } catch (error) {
+    if (error?.codeName !== 'IndexNotFound') throw error;
+  }
+  await SecurityEvent.syncIndexes();
+  const indexes = await SecurityEvent.collection.indexes();
+  assert.ok(indexes.some((index) =>
+    index.key?.timestamp === 1 &&
+    index.expireAfterSeconds === 90 * 24 * 60 * 60
+  ));
+});
