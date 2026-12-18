@@ -618,7 +618,14 @@ export const getMe = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      user,
+      user: {
+        id: user._id,
+        name: user.name,
+        email: user.email,
+        avatar: user.avatar || '',
+        isVerified: user.isVerified,
+        createdAt: user.createdAt,
+      },
       settings,
     });
   } catch (error) {
