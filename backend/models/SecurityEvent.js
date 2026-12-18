@@ -1,23 +1,27 @@
+
 import mongoose from 'mongoose';
 
-const RETENTION_SECONDS = 90 * 24 * 60 * 60; // 90 days
-
-const SecurityEventSchema = new mongoose.Schema(
+const securityEventSchema = new mongoose.Schema(
   {
+    timestamp: {
+      type: Date,
+      default: Date.now,
+      index: true,
+    },
     eventType: {
       type: String,
       required: true,
-      enum: [
-        'token_refresh_failure',
-        'oauth_state_failure',
-        'google_id_mismatch',
-        'oauth_unverified_email',
-        'rate_limit_store_unavailable',
-      ],
+      trim: true,
+    },
+    outcome: {
+      type: String,
+      required: true,
+      enum: ['success', 'failure', 'rejected'],
     },
     reason: {
       type: String,
-      required: true,
+      default: '',
+      trim: true,
     },
     userHash: {
       type: String,
@@ -26,17 +30,21 @@ const SecurityEventSchema = new mongoose.Schema(
     route: {
       type: String,
       default: '',
-    },
-    createdAt: {
-      type: Date,
-      default: Date.now,
-      expires: RETENTION_SECONDS,
+      trim: true,
     },
   },
-  { versionKey: false }
+  {
+    timestamps: true,
+  }
+);
+
+securityEventSchema.index(
+  { timestamp: 1 },
+  { expireAfterSeconds: 90 * 24 * 60 * 60 }
 );
 
 const SecurityEvent =
-  mongoose.models.SecurityEvent || mongoose.model('SecurityEvent', SecurityEventSchema);
+  mongoose.models.SecurityEvent ||
+  mongoose.model('SecurityEvent', securityEventSchema);
 
 export default SecurityEvent;

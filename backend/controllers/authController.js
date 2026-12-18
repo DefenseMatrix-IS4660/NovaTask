@@ -317,7 +317,13 @@ const isCodeMatch = user.otp
 
     if (!user.otp || isExpired || !isCodeMatch) {
       try {
-        await recordOtpFailureAtomically(user._id);
+        const failedState = await recordOtpFailureAtomically(user._id);
+        await recordSecurityEvent({
+          eventType: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'otp_account_lockout' : 'otp_verification_failed',
+          outcome: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'rejected' : 'failure',
+          reason: 'otp_verification_failed',
+          userId: user._id,
+        });
       } catch {
         return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
       }
@@ -335,6 +341,12 @@ const isCodeMatch = user.otp
       return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
     user = consumedUser;
+    await recordSecurityEvent({
+      eventType: 'sign_in_success',
+      outcome: 'success',
+      reason: 'otp_registration',
+      userId: user._id,
+    });
 
     const refreshToken = generateRefreshToken(user);
     user.refreshTokens = [hashToken(refreshToken)];
@@ -732,7 +744,13 @@ export const loginVerifyOtp = async (req, res, next) => {
 
     if (!user.otp || isExpired || !isCodeMatch) {
       try {
-        await recordOtpFailureAtomically(user._id);
+        const failedState = await recordOtpFailureAtomically(user._id);
+        await recordSecurityEvent({
+          eventType: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'otp_account_lockout' : 'otp_verification_failed',
+          outcome: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'rejected' : 'failure',
+          reason: 'otp_verification_failed',
+          userId: user._id,
+        });
       } catch {
         return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
       }
@@ -750,6 +768,12 @@ export const loginVerifyOtp = async (req, res, next) => {
       return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
     user = consumedUser;
+    await recordSecurityEvent({
+      eventType: 'sign_in_success',
+      outcome: 'success',
+      reason: 'otp_login',
+      userId: user._id,
+    });
 
     const refreshToken = generateRefreshToken(user);
     user.refreshTokens = [hashToken(refreshToken)]; // Reset active refresh tokens list on new OTP verify for security
