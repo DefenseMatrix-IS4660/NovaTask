@@ -11,6 +11,7 @@ const TaskSchema = new mongoose.Schema(
     description: {
       type: String,
       trim: true,
+      maxlength: [5000, 'Description cannot be more than 5000 characters'],
       default: '',
     },
     status: {
@@ -43,12 +44,12 @@ const TaskSchema = new mongoose.Schema(
     },
     assignee: {
       name: { type: String, default: null },
-      email: { type: String, default: null },
+      email: { type: String, lowercase: true, trim: true, default: null },
       avatar: { type: String, default: null },
     },
     assignees: [{
       name: { type: String, default: null },
-      email: { type: String, default: null },
+      email: { type: String, lowercase: true, trim: true, default: null },
       avatar: { type: String, default: null },
     }],
   },

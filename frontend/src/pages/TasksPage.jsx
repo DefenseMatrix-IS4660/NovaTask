@@ -23,6 +23,7 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import api from '../services/api';
+import { fetchAllTasks } from '../utils/taskPagination';
 import toast from 'react-hot-toast';
 import { slideUp, staggerContainer, fadeIn } from '../animations/motion';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -117,10 +118,17 @@ const TasksPage = () => {
     }
   };
 
-  const fetchTasks = async () => {
+  const searchQuery = searchParams.get('search') || '';
+  const searchQueryRef = useRef(searchQuery);
+  const isInitialFetchRef = useRef(true);
+
+  useEffect(() => {
+    searchQueryRef.current = searchQuery;
+  }, [searchQuery]);
+
+  const fetchTasks = async (query = searchQueryRef.current, options = {}) => {
     try {
-      const res = await api.get('/tasks');
-      const list = res.data.data || [];
+      const list = await fetchAllTasks(api, { search: query }, options);
       setTasks(list);
 
       // Compute statistics dynamically from real database tasks
@@ -130,6 +138,9 @@ const TasksPage = () => {
       const high = list.filter(t => t.priority === 'high' && t.status !== 'done').length;
       setCounts({ todo, progress, completed, high });
     } catch (error) {
+      if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED') {
+        return;
+      }
       toast.error('Failed to load tasks.');
     } finally {
       setLoading(false);
@@ -166,8 +177,22 @@ const TasksPage = () => {
   const todoPct = totalTasks > 0 ? (counts.todo / totalTasks) * 100 : 0;
 
   useEffect(() => {
-    fetchTasks();
-  }, []);
+    const controller = new AbortController();
+    if (isInitialFetchRef.current) {
+      isInitialFetchRef.current = false;
+      fetchTasks(searchQuery, { signal: controller.signal });
+      return () => controller.abort();
+    }
+
+    const timer = setTimeout(() => {
+      fetchTasks(searchQuery, { signal: controller.signal });
+    }, 250);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchQuery]);
 
   // Sync vocal trigger updates
   useEffect(() => {
@@ -290,7 +315,7 @@ const TasksPage = () => {
       setIsModalOpen(false);
       fetchTasks();
     } catch (err) {
-      toast.error('Failed to save task');
+      toast.error(err.response?.data?.error || 'Failed to save task');
     }
   };
 
