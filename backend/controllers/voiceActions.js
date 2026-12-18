@@ -39,6 +39,7 @@ const schemas = new Map(Object.entries({
 }));
 
 function audit(action, decision) {
+  console.info('[ISP-04]', { action: schemas.has(action) ? action : 'unknown', decision });
   if (decision === 'rejected') {
     void recordSecurityEvent({
       eventType: 'assistant_action_rejected',

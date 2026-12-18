@@ -6,7 +6,7 @@ export const pseudonymizeUserId = (userId) => {
   if (!userId) {
     return null;
   }
-  const key = process.env.SECURITY_LOG_KEY;
+  const key = process.env.SECURITY_LOG_KEY || process.env.JWT_REFRESH_SECRET;
   if (!key) return null;
   return crypto.createHmac('sha256', key).update(String(userId)).digest('hex');
 };
