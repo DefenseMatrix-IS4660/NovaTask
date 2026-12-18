@@ -132,7 +132,7 @@ const recordOtpFailureAtomically = async (userId) => {
   );
 };
 
-const claimOtpResend = async (userId) => {
+export const claimOtpResend = async (userId) => {
   const now = Date.now();
   const cutoff = new Date(now - OTP_RESEND_WINDOW_MS);
   const cooldownCutoff = new Date(now - OTP_RESEND_COOLDOWN_MS);

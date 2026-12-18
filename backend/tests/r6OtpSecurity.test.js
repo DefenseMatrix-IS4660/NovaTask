@@ -11,6 +11,7 @@ import { errorHandler } from '../middleware/errorMiddleware.js';
 import User from '../models/User.js';
 import SecurityEvent from '../models/SecurityEvent.js';
 import { sendEmail } from '../utils/email.js';
+import { claimOtpResend } from '../controllers/authController.js';
 
 let mongoServer;
 let server;
@@ -140,4 +141,71 @@ test('T22: security events contain no OTP, token, or email values and TTL is con
     index.key?.timestamp === 1 &&
     index.expireAfterSeconds === 90 * 24 * 60 * 60
   ));
+});
+
+test('T19 additional: simultaneous valid verification allows only one success', async () => {
+  const user = await User.create({
+    name: 'T19 Concurrent',
+    email: 't19.concurrent@example.com',
+    isVerified: true,
+  });
+  user.otp = { verifier: hmacOtp('246810'), expiresAt: new Date(Date.now() + 10 * 60 * 1000) };
+  await user.save();
+
+  const responses = await Promise.all([
+    post('/api/auth/login/verify-otp', { email: user.email, otp: '246810' }),
+    post('/api/auth/login/verify-otp', { email: user.email, otp: '246810' }),
+  ]);
+  assert.equal(responses.filter(({ status }) => status === 200).length, 1);
+});
+
+test('R6 resend: cooldown and hourly limit are enforced in MongoDB', async () => {
+  const user = await User.create({
+    name: 'Resend User',
+    email: 'resend@example.com',
+    isVerified: true,
+  });
+
+  assert.equal((await claimOtpResend(user._id)).allowed, true);
+  assert.equal((await claimOtpResend(user._id)).allowed, false);
+
+  const timestamps = Array.from({ length: 5 }, () => new Date(Date.now() - 61_000));
+  await User.findByIdAndUpdate(user._id, {
+    otpLastSentAt: new Date(Date.now() - 61_000),
+    otpResendTimestamps: timestamps,
+  });
+  assert.equal((await claimOtpResend(user._id)).allowed, false);
+});
+
+test('R6: unknown, wrong-code, and blocked-account verification replies are equivalent', async () => {
+  const known = await User.create({
+    name: 'Known',
+    email: 'known-r6@example.com',
+    isVerified: true,
+  });
+  known.otp = { verifier: hmacOtp('135790'), expiresAt: new Date(Date.now() + 10 * 60 * 1000) };
+  await known.save();
+
+  const blocked = await User.create({
+    name: 'Blocked',
+    email: 'blocked-r6@example.com',
+    isVerified: true,
+  });
+  blocked.otp = { verifier: hmacOtp('112233'), expiresAt: new Date(Date.now() + 10 * 60 * 1000) };
+  blocked.otpLockedUntil = new Date(Date.now() + 10 * 60 * 1000);
+  await blocked.save();
+
+  const scenarios = [
+    ['/api/auth/login/verify-otp', { email: 'unknown-r6@example.com', otp: '000000' }],
+    ['/api/auth/login/verify-otp', { email: known.email, otp: '000000' }],
+    ['/api/auth/login/verify-otp', { email: blocked.email, otp: '112233' }],
+  ];
+  const measured = [];
+  for (const [path, body] of scenarios) {
+    const start = process.hrtime.bigint();
+    const response = await post(path, body);
+    measured.push(Number(process.hrtime.bigint() - start) / 1e6);
+    assert.equal(response.status, 400);
+  }
+  assert.ok(Math.max(...measured) - Math.min(...measured) < 500);
 });
