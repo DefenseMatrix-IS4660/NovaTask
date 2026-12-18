@@ -12,11 +12,179 @@ import * as mockStore from '../utils/mockStore.js';
 import { sendEmail } from '../utils/email.js';
 import { recordSecurityEvent } from '../utils/securityEvent.js';
 
-// Helper to generate 6-digit OTP securely
-const generateOTP = () => crypto.randomInt(100000, 1000000).toString();
+const OTP_VALIDITY_MS = 10 * 60 * 1000;
+const OTP_FAILURE_LIMIT = 5;
+const OTP_LOCKOUT_MS = 15 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+const OTP_RESEND_LIMIT = 5;
+const OTP_RESEND_WINDOW_MS = 60 * 60 * 1000;
 
-// Helper to hash OTP code using SHA-256
-const hashOTP = (otp) => crypto.createHash('sha256').update(otp).digest('hex');
+// Generate a cryptographically secure six-digit OTP
+const generateOTP = () => {
+  return crypto.randomInt(100000, 1000000).toString();
+};
+
+// Get the separately managed OTP HMAC key
+const getOtpHmacKey = () => {
+  const key = process.env.OTP_HMAC_KEY;
+
+  if (!key) {
+    throw new Error('OTP_HMAC_KEY is not configured');
+  }
+
+  const keyBuffer = Buffer.from(key, 'base64');
+  const canonicalKey = keyBuffer.toString('base64').replace(/=+$/, '');
+  const suppliedKey = key.trim().replace(/=+$/, '');
+
+  if (suppliedKey !== canonicalKey || keyBuffer.length !== 32) {
+    throw new Error('OTP_HMAC_KEY must decode to exactly 32 bytes');
+  }
+
+  return keyBuffer;
+};
+
+// Generate an HMAC-SHA-256 verifier
+const hashOTP = (otp) => {
+  return crypto
+    .createHmac('sha256', getOtpHmacKey())
+    .update(otp)
+    .digest('hex');
+};
+
+// Compare OTP verifiers using constant-time comparison
+const verifyOTP = (otp, storedVerifier) => {
+  if (
+    typeof storedVerifier !== 'string' ||
+    !/^[a-f0-9]{64}$/i.test(storedVerifier)
+  ) {
+    return false;
+  }
+
+  const expected = Buffer.from(hashOTP(otp), 'hex');
+  const actual = Buffer.from(storedVerifier, 'hex');
+
+  return (
+    actual.length === expected.length &&
+    crypto.timingSafeEqual(actual, expected)
+  );
+};
+
+const consumeOtpAtomically = async (user, expectedVerifier) => {
+  return User.findOneAndUpdate(
+    {
+      _id: user._id,
+      'otp.verifier': expectedVerifier,
+      'otp.expiresAt': { $gt: new Date() },
+    },
+    {
+      $set: { isVerified: true, otpAttempts: 0 },
+      $unset: { otp: '', otpLockedUntil: '' },
+    },
+    { new: true, runValidators: true }
+  );
+};
+
+const recordOtpFailureAtomically = async (userId) => {
+  const now = new Date();
+  const lockedUntil = new Date(now.getTime() + OTP_LOCKOUT_MS);
+
+  return User.findOneAndUpdate(
+    {
+      _id: userId,
+      $or: [
+        { otpLockedUntil: { $exists: false } },
+        { otpLockedUntil: null },
+        { otpLockedUntil: { $lte: now } },
+      ],
+    },
+    [
+      {
+        $set: {
+          _otpAttemptCount: {
+            $add: [{ $ifNull: ['$otpAttempts', 0] }, 1],
+          },
+        },
+      },
+      {
+        $set: {
+          otpAttempts: '$_otpAttemptCount',
+          otpLockedUntil: {
+            $cond: [
+              { $gte: ['$_otpAttemptCount', OTP_FAILURE_LIMIT] },
+              lockedUntil,
+              { $ifNull: ['$otpLockedUntil', null] },
+            ],
+          },
+          otp: {
+            $cond: [
+              { $gte: ['$_otpAttemptCount', OTP_FAILURE_LIMIT] },
+              {},
+              '$otp',
+            ],
+          },
+        },
+      },
+      { $unset: '_otpAttemptCount' },
+    ],
+    { new: true }
+  );
+};
+
+const claimOtpResend = async (userId) => {
+  const now = Date.now();
+  const cutoff = new Date(now - OTP_RESEND_WINDOW_MS);
+  const cooldownCutoff = new Date(now - OTP_RESEND_COOLDOWN_MS);
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const user = await User.findById(userId)
+      .select('+otpLastSentAt +otpResendTimestamps');
+    if (!user) return { allowed: false, unavailable: false };
+
+    const lastSentAt = user.otpLastSentAt ? new Date(user.otpLastSentAt).getTime() : 0;
+    if (lastSentAt > cooldownCutoff.getTime()) {
+      return { allowed: false, unavailable: false };
+    }
+
+    const timestamps = (user.otpResendTimestamps || [])
+      .map((timestamp) => new Date(timestamp).getTime())
+      .filter((timestamp) => timestamp >= cutoff.getTime());
+    if (timestamps.length >= OTP_RESEND_LIMIT) {
+      return { allowed: false, unavailable: false };
+    }
+
+    const sentAt = new Date(now);
+    const claimed = await User.findOneAndUpdate(
+      {
+        _id: userId,
+        otpLastSentAt: user.otpLastSentAt || null,
+        otpResendTimestamps: user.otpResendTimestamps || [],
+      },
+      [
+        {
+          $set: {
+            otpLastSentAt: sentAt,
+            otpResendTimestamps: {
+              $concatArrays: [
+                {
+                  $filter: {
+                    input: { $ifNull: ['$otpResendTimestamps', []] },
+                    as: 'timestamp',
+                    cond: { $gte: ['$$timestamp', cutoff] },
+                  },
+                },
+                [sentAt],
+              ],
+            },
+          },
+        },
+      ],
+      { new: true }
+    );
+    if (claimed) return { allowed: true, unavailable: false };
+  }
+
+  return { allowed: false, unavailable: false };
+};
 
 const objectIdSchema = z.string().length(24).regex(/^[a-f\d]{24}$/i);
 
@@ -35,46 +203,42 @@ export const register = async (req, res, next) => {
     const normalizedEmail = email.toLowerCase();
     const isDbConnected = mongoose.connection.readyState === 1;
 
-    let user;
-    if (isDbConnected) {
-      user = await User.findOne({ email: normalizedEmail });
-    } else {
-      user = await mockStore.findUserByEmail(normalizedEmail);
+    if (!isDbConnected) {
+      return next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
     }
+
+    let user;
+    user = await User.findOne({ email: normalizedEmail });
 
     if (user && user.isVerified) {
       return next(new ErrorResponse('User already exists and is verified', 400));
     }
 
-    const otpCode = generateOTP();
-    const otpExpires = new Date(Date.now() + 30 * 60 * 1000); // 30 mins
-    const hashedOtp = hashOTP(otpCode);
-
-    if (user) {
-      user.name = name;
-      user.otp = { code: hashedOtp, expiresAt: otpExpires };
-      if (isDbConnected) {
-        await user.save();
-      } else {
-        await mockStore.saveUser(user);
-      }
+    if (!user) {
+      user = await User.create({ name, email: normalizedEmail });
     } else {
-      if (isDbConnected) {
-        user = await User.create({
-          name,
-          email: normalizedEmail,
-          otp: { code: hashedOtp, expiresAt: otpExpires },
-        });
-      } else {
-        user = await mockStore.createUser({
-          name,
-          email,
-          isVerified: false,
-        });
-        user.otp = { code: hashedOtp, expiresAt: otpExpires };
-        await mockStore.saveUser(user);
-      }
+      user.name = name;
     }
+
+    let resendClaim;
+    try {
+      resendClaim = await claimOtpResend(user._id);
+    } catch {
+      return next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
+    }
+    if (!resendClaim.allowed) {
+      return next(new ErrorResponse('Please wait before requesting another OTP', 429));
+    }
+
+    const otpCode = generateOTP();
+    const otpExpires = new Date(Date.now() + OTP_VALIDITY_MS);
+    const otpVerifier = hashOTP(otpCode);
+
+    user.otp = {
+      verifier: otpVerifier,
+      expiresAt: otpExpires,
+    };
+    await user.save();
 
     // Send real/Ethereal email containing the verification OTP
     const emailResult = await sendEmail({
@@ -119,31 +283,55 @@ export const verifyOtp = async (req, res, next) => {
     const normalizedEmail = email.toLowerCase();
     const isDbConnected = mongoose.connection.readyState === 1;
 
+    if (!isDbConnected) {
+      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
+    }
+
     let user;
-    if (isDbConnected) {
-      user = await User.findOne({ email: normalizedEmail });
-    } else {
-      user = await mockStore.findUserByEmail(normalizedEmail);
+    try {
+      user = await User.findOne({ email: normalizedEmail })
+        .select('+otp.verifier +otp.expiresAt +otpAttempts +otpLockedUntil');
+    } catch {
+      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
 
     if (!user) {
       return next(new ErrorResponse('User not found', 404));
     }
 
-    // Allow 10 minutes clock skew grace period between database and server
-    const clockSkewGraceMs = 10 * 60 * 1000;
-    const isExpired = user.otp ? (Date.now() - clockSkewGraceMs > new Date(user.otp.expiresAt).getTime()) : true;
-    const isCodeMatch = user.otp ? (user.otp.code === hashOTP(otp)) : false;
+    const now = new Date();
+    if (user.otpLockedUntil && new Date(user.otpLockedUntil).getTime() > now.getTime()) {
+      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+    }
 
-    console.log(`[VERIFY OTP] Email: ${normalizedEmail}, Has OTP: ${!!user.otp}, Code Matches: ${isCodeMatch}, Expired: ${isExpired}, Server Time: ${new Date().toISOString()}, OTP Expires At: ${user.otp?.expiresAt ? new Date(user.otp.expiresAt).toISOString() : 'N/A'}`);
+const isExpired =
+  !user.otp?.expiresAt ||
+  new Date(user.otp.expiresAt).getTime() <= now.getTime();
 
-    if (!user.otp || !isCodeMatch || isExpired) {
+const isCodeMatch = user.otp
+  ? verifyOTP(otp, user.otp.verifier)
+  : false;
+
+    if (!user.otp || isExpired || !isCodeMatch) {
+      try {
+        await recordOtpFailureAtomically(user._id);
+      } catch {
+        return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
+      }
       return next(new ErrorResponse('Invalid or expired OTP code', 400));
     }
 
     // Success! Verify user and log in immediately (no password required)
-    user.isVerified = true;
-    user.otp = undefined;
+    let consumedUser;
+    try {
+      consumedUser = await consumeOtpAtomically(user, user.otp.verifier);
+    } catch {
+      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
+    }
+    if (!consumedUser) {
+      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+    }
+    user = consumedUser;
 
     const refreshToken = generateRefreshToken(user);
     user.refreshTokens = [hashToken(refreshToken)];
@@ -438,28 +626,37 @@ export const loginSendOtp = async (req, res, next) => {
     const normalizedEmail = email.toLowerCase();
     const isDbConnected = mongoose.connection.readyState === 1;
 
-    let user;
-    if (isDbConnected) {
-      user = await User.findOne({ email: normalizedEmail });
-    } else {
-      user = await mockStore.findUserByEmail(normalizedEmail);
+    if (!isDbConnected) {
+      return next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
     }
+
+    let user;
+    user = await User.findOne({ email: normalizedEmail });
 
     if (!user) {
       return next(new ErrorResponse('Account not found with this email', 404));
     }
 
-    const otpCode = generateOTP();
-    const otpExpires = new Date(Date.now() + 30 * 60 * 1000); // 30 mins
-    const hashedOtp = hashOTP(otpCode);
-
-    user.otp = { code: hashedOtp, expiresAt: otpExpires };
-
-    if (isDbConnected) {
-      await user.save();
-    } else {
-      await mockStore.saveUser(user);
+    let resendClaim;
+    try {
+      resendClaim = await claimOtpResend(user._id);
+    } catch {
+      return next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
     }
+    if (!resendClaim.allowed) {
+      return next(new ErrorResponse('Please wait before requesting another OTP', 429));
+    }
+
+    const otpCode = generateOTP();
+const otpExpires = new Date(Date.now() + OTP_VALIDITY_MS);
+const otpVerifier = hashOTP(otpCode);
+
+user.otp = {
+  verifier: otpVerifier,
+  expiresAt: otpExpires,
+};
+
+    await user.save();
 
     // Send email via nodemailer
     const emailResult = await sendEmail({
@@ -504,31 +701,51 @@ export const loginVerifyOtp = async (req, res, next) => {
     const normalizedEmail = email.toLowerCase();
     const isDbConnected = mongoose.connection.readyState === 1;
 
+    if (!isDbConnected) {
+      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
+    }
+
     let user;
-    if (isDbConnected) {
-      user = await User.findOne({ email: normalizedEmail });
-    } else {
-      user = await mockStore.findUserByEmail(normalizedEmail);
+    try {
+      user = await User.findOne({ email: normalizedEmail })
+        .select('+otp.verifier +otp.expiresAt +otpAttempts +otpLockedUntil');
+    } catch {
+      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
 
     if (!user) {
       return next(new ErrorResponse('User not found', 404));
     }
 
-    // Allow 10 minutes clock skew grace period between database and server
-    const clockSkewGraceMs = 10 * 60 * 1000;
-    const isExpired = user.otp ? (Date.now() - clockSkewGraceMs > new Date(user.otp.expiresAt).getTime()) : true;
-    const isCodeMatch = user.otp ? (user.otp.code === hashOTP(otp)) : false;
+    const now = new Date();
+    if (user.otpLockedUntil && new Date(user.otpLockedUntil).getTime() > now.getTime()) {
+      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+    }
 
-    console.log(`[VERIFY LOGIN OTP] Email: ${normalizedEmail}, Has OTP: ${!!user.otp}, Code Matches: ${isCodeMatch}, Expired: ${isExpired}, Server Time: ${new Date().toISOString()}, OTP Expires At: ${user.otp?.expiresAt ? new Date(user.otp.expiresAt).toISOString() : 'N/A'}`);
+    const isExpired = !user.otp?.expiresAt ||
+      new Date(user.otp.expiresAt).getTime() <= Date.now();
+    const isCodeMatch = user.otp ? verifyOTP(otp, user.otp.verifier) : false;
 
-    if (!user.otp || !isCodeMatch || isExpired) {
+    if (!user.otp || isExpired || !isCodeMatch) {
+      try {
+        await recordOtpFailureAtomically(user._id);
+      } catch {
+        return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
+      }
       return next(new ErrorResponse('Invalid or expired OTP code', 400));
     }
 
     // Success! Clear OTP and mark verified (if not already)
-    user.isVerified = true;
-    user.otp = undefined;
+    let consumedUser;
+    try {
+      consumedUser = await consumeOtpAtomically(user, user.otp.verifier);
+    } catch {
+      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
+    }
+    if (!consumedUser) {
+      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+    }
+    user = consumedUser;
 
     const refreshToken = generateRefreshToken(user);
     user.refreshTokens = [hashToken(refreshToken)]; // Reset active refresh tokens list on new OTP verify for security
