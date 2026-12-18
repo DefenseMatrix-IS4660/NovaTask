@@ -180,12 +180,12 @@ const TasksPage = () => {
     const controller = new AbortController();
     if (isInitialFetchRef.current) {
       isInitialFetchRef.current = false;
-      fetchTasks(searchQuery, { signal: controller.signal });
+      void fetchTasks(searchQuery, { signal: controller.signal });
       return () => controller.abort();
     }
 
     const timer = setTimeout(() => {
-      fetchTasks(searchQuery, { signal: controller.signal });
+      void fetchTasks(searchQuery, { signal: controller.signal });
     }, 250);
 
     return () => {
