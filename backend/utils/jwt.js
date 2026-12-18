@@ -15,9 +15,9 @@ export const generateAccessToken = (user) => {
 
 export const generateRefreshToken = (user) => {
   return jwt.sign(
-    { id: user._id },
+    { id: user._id, jti: crypto.randomUUID() },
     process.env.JWT_REFRESH_SECRET || 'novatask_refresh_secret_key_54321',
-    { expiresIn: '30d' }
+    { expiresIn: '7d' }
   );
 };
 

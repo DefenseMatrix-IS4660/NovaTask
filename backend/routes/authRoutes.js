@@ -1,4 +1,6 @@
+import crypto from 'crypto';
 import express from 'express';
+import mongoose from 'mongoose';
 import passport from 'passport';
 import {
   register,
@@ -10,16 +12,99 @@ import {
   getMe,
 } from '../controllers/authController.js';
 import { protect } from '../middleware/authMiddleware.js';
-import { authLimiter } from '../middleware/rateLimiter.js';
+import { authLimiter, refreshLimiter, oauthCallbackLimiter } from '../middleware/rateLimiter.js';
+import { ErrorResponse } from '../middleware/errorMiddleware.js';
+import OAuthState from '../models/OAuthState.js';
 import { generateAccessToken, generateRefreshToken, hashToken } from '../utils/jwt.js';
+import { recordSecurityEvent } from '../utils/securityEvent.js';
 
 const router = express.Router();
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+
+const getOAuthStateCookieOptions = () => ({
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: 'lax',
+  path: '/api/auth/google/callback',
+});
+
+export const initiateGoogleAuth = async (req, res, next) => {
+  try {
+    if (mongoose.connection.readyState !== 1) {
+      return next(new ErrorResponse('Authentication service temporarily unavailable', 503));
+    }
+
+    const state = crypto.randomBytes(32).toString('hex');
+    const browserSecret = crypto.randomBytes(32).toString('hex');
+
+    await OAuthState.create({
+      _id: hashToken(state),
+      bindingHash: hashToken(browserSecret),
+      expiresAt: new Date(Date.now() + OAUTH_STATE_TTL_MS),
+    });
+
+    res.cookie('oauthState', browserSecret, {
+      ...getOAuthStateCookieOptions(),
+      maxAge: OAUTH_STATE_TTL_MS,
+    });
+
+    return passport.authenticate('google', {
+      scope: ['profile', 'email'],
+      prompt: 'select_account',
+      session: false,
+      state,
+    })(req, res, next);
+  } catch (error) {
+    return next(error);
+  }
+};
+
+export const verifyOAuthState = async (req, res, next) => {
+  try {
+    const state = typeof req.query?.state === 'string' ? req.query.state : '';
+    const browserSecret = typeof req.cookies?.oauthState === 'string' ? req.cookies.oauthState : '';
+
+    res.clearCookie('oauthState', getOAuthStateCookieOptions());
+
+    if (!state || !browserSecret) {
+      await recordSecurityEvent({
+        eventType: 'oauth_state_failure',
+        reason: 'missing_oauth_state',
+        route: '/api/auth/google/callback',
+      });
+      return next(new ErrorResponse('Invalid or expired OAuth state', 403));
+    }
+
+    if (mongoose.connection.readyState !== 1) {
+      return next(new ErrorResponse('Authentication service temporarily unavailable', 503));
+    }
+
+    const consumed = await OAuthState.findOneAndDelete({
+      _id: hashToken(state),
+      bindingHash: hashToken(browserSecret),
+      expiresAt: { $gt: new Date() },
+    });
+
+    if (!consumed) {
+      await recordSecurityEvent({
+        eventType: 'oauth_state_failure',
+        reason: 'invalid_or_reused_oauth_state',
+        route: '/api/auth/google/callback',
+      });
+      return next(new ErrorResponse('Invalid or expired OAuth state', 403));
+    }
+
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+};
 
 // Google OAuth routes
-router.get('/google', passport.authenticate('google', { scope: ['profile', 'email'], prompt: 'select_account', session: false }));
-router.get('/google/callback', passport.authenticate('google', { 
-  failureRedirect: `${process.env.CLIENT_URL || 'http://localhost:5173'}/login?error=auth_failed`, 
-  session: false 
+router.get('/google', initiateGoogleAuth);
+router.get('/google/callback', oauthCallbackLimiter, verifyOAuthState, passport.authenticate('google', {
+  failureRedirect: `${process.env.CLIENT_URL || 'http://localhost:5173'}/login?error=auth_failed`,
+  session: false,
 }), async (req, res, next) => {
   try {
     const accessToken = generateAccessToken(req.user);
@@ -52,7 +137,7 @@ router.get('/google/callback', passport.authenticate('google', {
 
     res.redirect(`${process.env.CLIENT_URL || 'http://localhost:5173'}/login`);
   } catch (error) {
-    console.error('Google OAuth Callback Error:', error);
+    console.error('Google OAuth Callback Error:', error?.message || 'unknown_error');
     res.redirect(`${process.env.CLIENT_URL || 'http://localhost:5173'}/login?error=auth_failed`);
   }
 });
@@ -62,7 +147,7 @@ router.post('/register', authLimiter, register);
 router.post('/verify-otp', authLimiter, verifyOtp);
 router.post('/login/send-otp', authLimiter, loginSendOtp);
 router.post('/login/verify-otp', authLimiter, loginVerifyOtp);
-router.post('/refresh', refresh);
+router.post('/refresh', refreshLimiter, refresh);
 
 // Protected Auth Endpoints
 router.post('/logout', protect, logout);

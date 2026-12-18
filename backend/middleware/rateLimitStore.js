@@ -1,7 +1,8 @@
 import mongoose from 'mongoose';
 import { MemoryStore } from 'express-rate-limit';
+import { ErrorResponse } from './errorMiddleware.js';
 
-const RateLimitHitSchema = new mongoose.Schema(
+export const RateLimitHitSchema = new mongoose.Schema(
   {
     _id: { type: String, required: true },
     hits: { type: Number, default: 0 },
@@ -21,16 +22,17 @@ const RateLimitHit = mongoose.models.RateLimitHit || mongoose.model('RateLimitHi
  * unavailable it counts in memory, as the limiter did before.
  */
 export class MongoRateLimitStore {
-  constructor({ prefix = 'rl:', model = RateLimitHit } = {}) {
+  constructor({ prefix = 'rl:', model = RateLimitHit, failClosed = false } = {}) {
     this.prefix = prefix;
     this.model = model;
     this.localKeys = false;
-    this.fallback = new MemoryStore();
+    this.failClosed = failClosed;
+    this.fallback = failClosed ? null : new MemoryStore();
   }
 
   init(options) {
     this.windowMs = options.windowMs;
-    this.fallback.init(options);
+    this.fallback?.init(options);
   }
 
   usesDatabase() {
@@ -39,6 +41,9 @@ export class MongoRateLimitStore {
 
   async get(key) {
     if (!this.usesDatabase()) {
+      if (this.failClosed) {
+        throw new ErrorResponse('Rate limit store unavailable', 503);
+      }
       return this.fallback.get(key);
     }
     try {
@@ -49,12 +54,18 @@ export class MongoRateLimitStore {
       return { totalHits: doc.hits, resetTime: doc.resetAt };
     } catch (error) {
       console.error('[RATE LIMIT] Shared store unavailable:', error.message);
+      if (this.failClosed) {
+        throw new ErrorResponse('Rate limit store unavailable', 503);
+      }
       return this.fallback.get(key);
     }
   }
 
   async increment(key) {
     if (!this.usesDatabase()) {
+      if (this.failClosed) {
+        throw new ErrorResponse('Rate limit store unavailable', 503);
+      }
       return this.fallback.increment(key);
     }
     try {
@@ -78,13 +89,16 @@ export class MongoRateLimitStore {
       return { totalHits: doc.hits, resetTime: doc.resetAt };
     } catch (error) {
       console.error('[RATE LIMIT] Shared store unavailable:', error.message);
+      if (this.failClosed) {
+        throw new ErrorResponse('Rate limit store unavailable', 503);
+      }
       return this.fallback.increment(key);
     }
   }
 
   async decrement(key) {
     if (!this.usesDatabase()) {
-      return this.fallback.decrement(key);
+      return this.fallback?.decrement(key);
     }
     try {
       await this.model.collection.updateOne(
@@ -97,7 +111,7 @@ export class MongoRateLimitStore {
   }
 
   async resetKey(key) {
-    await this.fallback.resetKey(key);
+    await this.fallback?.resetKey(key);
     if (!this.usesDatabase()) {
       return;
     }
