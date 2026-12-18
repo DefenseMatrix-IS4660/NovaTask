@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import crypto from 'crypto';
+import { z } from 'zod';
 import User from '../models/User.js';
 import UserSettings from '../models/UserSettings.js';
 import { generateAccessToken, generateRefreshToken, verifyRefreshToken, hashToken } from '../utils/jwt.js';
@@ -16,6 +17,8 @@ const generateOTP = () => crypto.randomInt(100000, 1000000).toString();
 
 // Helper to hash OTP code using SHA-256
 const hashOTP = (otp) => crypto.createHash('sha256').update(otp).digest('hex');
+
+const objectIdSchema = z.string().length(24).regex(/^[a-f\d]{24}$/i);
 
 // @desc    Register a user (Step 1: Name and Email, sends OTP)
 // @route   POST /api/auth/register
@@ -216,23 +219,25 @@ export const refresh = async (req, res, next) => {
     }
 
     const decoded = verifyRefreshToken(refreshToken);
-    if (!decoded || !mongoose.Types.ObjectId.isValid(decoded.id)) {
+    const parsedId = objectIdSchema.safeParse(decoded?.id);
+    if (!parsedId.success) {
       await recordSecurityEvent({
         eventType: 'token_refresh_failure',
         reason: 'invalid_token',
-        userId: decoded?.id,
+        userId: typeof decoded?.id === 'string' ? decoded.id : null,
         route: '/api/auth/refresh',
       });
       return next(new ErrorResponse('Invalid refresh token', 401));
     }
 
+    const userId = new mongoose.Types.ObjectId(parsedId.data);
     const oldHash = hashToken(refreshToken);
-    const newRefreshToken = generateRefreshToken({ _id: decoded.id });
+    const newRefreshToken = generateRefreshToken({ _id: userId });
     const newHash = hashToken(newRefreshToken);
 
     // Replace the old refresh token hash atomically in one conditional update
     const updatedUser = await User.findOneAndUpdate(
-      { _id: decoded.id, refreshTokens: oldHash },
+      { _id: { $eq: userId }, refreshTokens: { $eq: oldHash } },
       [
         {
           $set: {

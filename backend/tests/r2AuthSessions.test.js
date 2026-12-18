@@ -446,6 +446,14 @@ describe('R2 / ISP-02 Authentication and Sessions', () => {
     });
     assert.equal(invalidRes.status, 401);
 
+    // Non-scalar / operator-shaped id claim inside a signed refresh token is rejected before DB lookup
+    const operatorIdToken = generateRefreshToken({ _id: { $ne: null } });
+    const operatorRes = await fetch(`${baseUrl}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { Cookie: `refreshToken=${operatorIdToken}` },
+    });
+    assert.equal(operatorRes.status, 401);
+
     const unknownUserToken = generateRefreshToken({ _id: DUMMY_ID });
     const inactiveRes = await fetch(`${baseUrl}/api/auth/refresh`, {
       method: 'POST',
@@ -456,7 +464,7 @@ describe('R2 / ISP-02 Authentication and Sessions', () => {
     const reasons = (await SecurityEvent.find({ eventType: 'token_refresh_failure' }).lean())
       .map((e) => e.reason)
       .sort();
-    assert.deepEqual(reasons, ['invalid_token', 'missing_token', 'token_not_active']);
+    assert.deepEqual(reasons, ['invalid_token', 'invalid_token', 'missing_token', 'token_not_active']);
   });
 
   test('T06: refresh and Google callback rate limiters share counts across instances and enforce 429', async () => {
