@@ -32,8 +32,32 @@ const UserSchema = new mongoose.Schema(
       default: false,
     },
     otp: {
-      code: String,
-      expiresAt: Date,
+  verifier: {
+    type: String,
+    select: false,
+  },
+  expiresAt: {
+    type: Date,
+    select: false,
+  },
+},
+    otpAttempts: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
+    otpLockedUntil: {
+      type: Date,
+      select: false,
+    },
+    otpLastSentAt: {
+      type: Date,
+      select: false,
+    },
+    otpResendTimestamps: {
+      type: [Date],
+      default: [],
+      select: false,
     },
     refreshTokens: [String], // Array for multiple devices
   },

@@ -37,6 +37,8 @@ jobs:
       # repository root so SonarQube can match them to the source files.
       - name: Backend tests with coverage
         working-directory: backend
+        env:
+          NODE_ENV: test
         run: |
           npm ci
           npm run test:coverage
