@@ -14,7 +14,10 @@ export const validateEmailConfiguration = () => {
 
   if (hasSmtpConfig || etherealAllowed) return;
 
-  if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
+  if (
+    process.env.NODE_ENV !== 'test' &&
+    (process.env.NODE_ENV === 'production' || process.env.VERCEL)
+  ) {
     throw new Error('SMTP configuration is required in production');
   }
 };

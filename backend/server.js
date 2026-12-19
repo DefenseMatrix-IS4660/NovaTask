@@ -14,7 +14,10 @@ import { apiLimiter } from './middleware/rateLimiter.js';
 import { requireAuthUnlessPublic } from './config/publicRoutes.js';
 import { validateEmailConfiguration } from './utils/email.js';
 
-if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
+if (
+  process.env.NODE_ENV !== 'test' &&
+  (process.env.NODE_ENV === 'production' || process.env.VERCEL)
+) {
   validateEmailConfiguration();
 }
 
