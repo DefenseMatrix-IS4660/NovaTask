@@ -21,6 +21,14 @@ const OTP_RESEND_WINDOW_MS = 60 * 60 * 1000;
 const OTP_SEND_GENERIC_MESSAGE = 'If the account is eligible, a verification code has been sent.';
 const OTP_VERIFY_GENERIC_ERROR = 'Invalid or expired OTP code';
 
+const stripBase64Padding = (value) => {
+  let result = value;
+  while (result.endsWith('=')) {
+    result = result.slice(0, -1);
+  }
+  return result;
+};
+
 // Generate a cryptographically secure six-digit OTP
 const generateOTP = () => {
   return crypto.randomInt(100000, 1000000).toString();
@@ -35,8 +43,8 @@ const getOtpHmacKey = () => {
   }
 
   const keyBuffer = Buffer.from(key, 'base64');
-  const canonicalKey = keyBuffer.toString('base64').replace(/=+$/, '');
-  const suppliedKey = key.trim().replace(/=+$/, '');
+  const canonicalKey = stripBase64Padding(keyBuffer.toString('base64'));
+  const suppliedKey = stripBase64Padding(key.trim());
 
   if (suppliedKey !== canonicalKey || keyBuffer.length !== 32) {
     throw new Error('OTP_HMAC_KEY must decode to exactly 32 bytes');

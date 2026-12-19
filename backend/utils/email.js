@@ -40,8 +40,8 @@ export const sendEmail = async (options) => {
   if (hasSmtpConfig) {
     transporter = nodemailer.createTransport({
       host: process.env.SMTP_HOST,
-      port: parseInt(process.env.SMTP_PORT, 10),
-      secure: process.env.SMTP_SECURE === 'true' || parseInt(process.env.SMTP_PORT || '587') === 465,
+      port: Number.parseInt(process.env.SMTP_PORT, 10),
+      secure: process.env.SMTP_SECURE === 'true' || Number.parseInt(process.env.SMTP_PORT || '587', 10) === 465,
       requireTLS: process.env.SMTP_SECURE !== 'true',
       auth: {
         user: process.env.SMTP_USER,
