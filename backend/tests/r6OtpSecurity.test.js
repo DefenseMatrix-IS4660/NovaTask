@@ -12,7 +12,7 @@ import { errorHandler } from '../middleware/errorMiddleware.js';
 import User from '../models/User.js';
 import SecurityEvent from '../models/SecurityEvent.js';
 import { sendEmail, validateEmailConfiguration } from '../utils/email.js';
-import { claimOtpResend, getOtpHmacKey } from '../controllers/authController.js';
+import { claimOtpResend, getOtpHmacKey, issueOtpForUser } from '../controllers/authController.js';
 import { generateAccessToken } from '../utils/jwt.js';
 
 let mongoServer;
@@ -360,9 +360,15 @@ test('R6: sendEmail uses explicitly enabled local Ethereal', async () => {
   const originalCreateTransport = nodemailer.createTransport;
   const originalCreateTestAccount = nodemailer.createTestAccount;
   nodemailer.createTestAccount = async () => ({ user: 'ethereal-user', pass: 'ethereal-pass' });
-  nodemailer.createTransport = () => ({ sendMail: async () => {} });
+  let sent = false;
+  nodemailer.createTransport = () => ({
+    sendMail: async () => {
+      sent = true;
+    },
+  });
 
   await sendEmail({ email: 'recipient@example.com', subject: 'test', html: '<p>test</p>' });
+  assert.equal(sent, true);
 
   nodemailer.createTransport = originalCreateTransport;
   nodemailer.createTestAccount = originalCreateTestAccount;
@@ -373,4 +379,115 @@ test('R6: sendEmail uses explicitly enabled local Ethereal', async () => {
   restoreEnv('ALLOW_ETHEREAL', original.ALLOW_ETHEREAL);
   restoreEnv('NODE_ENV', original.NODE_ENV);
   restoreEnv('VERCEL', original.VERCEL);
+});
+
+test('R6: issueOtpForUser sends and stores a verifier', async () => {
+  const user = await User.create({
+    name: 'Issue OTP',
+    email: 'issue-otp-r6@example.com',
+    isVerified: true,
+  });
+  const original = {
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_PORT: process.env.SMTP_PORT,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+  };
+  process.env.SMTP_HOST = 'smtp.example.com';
+  process.env.SMTP_PORT = '587';
+  process.env.SMTP_USER = 'smtp-user';
+  process.env.SMTP_PASS = 'smtp-pass';
+
+  const originalCreateTransport = nodemailer.createTransport;
+  let sent = false;
+  nodemailer.createTransport = () => ({
+    sendMail: async () => {
+      sent = true;
+    },
+  });
+
+  const result = await issueOtpForUser({
+    user,
+    email: user.email,
+    name: user.name,
+    subject: 'Test OTP',
+    heading: 'Test OTP',
+    intro: 'Enter the code:',
+    footer: 'Valid for 10 minutes.',
+  });
+
+  assert.equal(result.status, 'sent');
+  assert.equal(sent, true);
+  const stored = await User.findById(user._id).select('+otp.verifier +otp.expiresAt');
+  assert.ok(stored.otp?.verifier);
+  assert.ok(stored.otp?.expiresAt > new Date());
+
+  nodemailer.createTransport = originalCreateTransport;
+  restoreEnv('SMTP_HOST', original.SMTP_HOST);
+  restoreEnv('SMTP_PORT', original.SMTP_PORT);
+  restoreEnv('SMTP_USER', original.SMTP_USER);
+  restoreEnv('SMTP_PASS', original.SMTP_PASS);
+});
+
+test('R6: issueOtpForUser reports resend limit', async () => {
+  const user = await User.create({
+    name: 'Limited OTP',
+    email: 'limited-otp-r6@example.com',
+    isVerified: true,
+  });
+  user.otpLastSentAt = new Date();
+  await user.save();
+
+  const result = await issueOtpForUser({
+    user,
+    email: user.email,
+    name: user.name,
+    subject: 'Test OTP',
+    heading: 'Test OTP',
+    intro: 'Enter the code:',
+    footer: 'Valid for 10 minutes.',
+  });
+  assert.equal(result.status, 'limited');
+});
+
+test('R6: issueOtpForUser reports email send failure', async () => {
+  const user = await User.create({
+    name: 'Failed OTP',
+    email: 'failed-otp-r6@example.com',
+    isVerified: true,
+  });
+  const original = {
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_PORT: process.env.SMTP_PORT,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+  };
+  process.env.SMTP_HOST = 'smtp.example.com';
+  process.env.SMTP_PORT = '587';
+  process.env.SMTP_USER = 'smtp-user';
+  process.env.SMTP_PASS = 'smtp-pass';
+
+  const originalCreateTransport = nodemailer.createTransport;
+  nodemailer.createTransport = () => ({
+    sendMail: async () => {
+      throw new Error('send failed');
+    },
+  });
+
+  const result = await issueOtpForUser({
+    user,
+    email: user.email,
+    name: user.name,
+    subject: 'Test OTP',
+    heading: 'Test OTP',
+    intro: 'Enter the code:',
+    footer: 'Valid for 10 minutes.',
+  });
+  assert.equal(result.status, 'unavailable');
+
+  nodemailer.createTransport = originalCreateTransport;
+  restoreEnv('SMTP_HOST', original.SMTP_HOST);
+  restoreEnv('SMTP_PORT', original.SMTP_PORT);
+  restoreEnv('SMTP_USER', original.SMTP_USER);
+  restoreEnv('SMTP_PASS', original.SMTP_PASS);
 });
