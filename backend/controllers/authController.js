@@ -234,6 +234,63 @@ export const claimOtpResend = async (userId) => {
   return { allowed: false, unavailable: false };
 };
 
+const otpEmailHtml = ({ name, heading, intro, footer }) => `
+  <div style="font-family: sans-serif; max-width: 500px; margin: auto; padding: 20px; border: 1px solid #e4e4e7; border-radius: 12px; background: #ffffff;">
+    <h2 style="color: #6366f1; text-align: center; margin-bottom: 20px;">${heading}</h2>
+    <p>Hi ${name || 'User'},</p>
+    <p>${intro}</p>
+    <div style="text-align: center; margin: 30px 0;">
+      <span style="font-family: monospace; font-size: 32px; font-weight: bold; letter-spacing: 4px; background: #f4f4f5; padding: 12px 24px; border-radius: 8px; color: #09090b; border: 1px solid #e4e4e7; display: inline-block;">{{OTP}}</span>
+    </div>
+    <p style="color: #71717a; font-size: 12px; text-align: center;">${footer}</p>
+  </div>
+`;
+
+export const issueOtpForUser = async ({
+  user,
+  email,
+  name,
+  subject,
+  heading,
+  intro,
+  footer,
+}) => {
+  let resendClaim;
+  try {
+    resendClaim = await claimOtpResend(user._id);
+  } catch {
+    return { status: 'unavailable' };
+  }
+  if (!resendClaim.allowed) return { status: 'limited' };
+
+  const otpCode = generateOTP();
+  user.otp = {
+    verifier: hashOTP(otpCode),
+    expiresAt: new Date(Date.now() + OTP_VALIDITY_MS),
+  };
+  await user.save();
+
+  const html = otpEmailHtml({ name, heading, intro, footer }).replace('{{OTP}}', otpCode);
+  try {
+    await sendEmail({ email, subject, html });
+  } catch {
+    return { status: 'unavailable' };
+  }
+  return { status: 'sent' };
+};
+
+const respondToOtpSendResult = (next, result) => {
+  if (result.status === 'unavailable') {
+    next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
+    return true;
+  }
+  if (result.status === 'limited') {
+    next(new ErrorResponse('Please wait before requesting another OTP', 429));
+    return true;
+  }
+  return false;
+};
+
 const objectIdSchema = z.string().length(24).regex(/^[a-f\d]{24}$/i);
 
 // @desc    Register a user (Step 1: Name and Email, sends OTP)
@@ -271,42 +328,16 @@ export const register = async (req, res, next) => {
       user.name = name;
     }
 
-    let resendClaim;
-    try {
-      resendClaim = await claimOtpResend(user._id);
-    } catch {
-      return next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
-    }
-    if (!resendClaim.allowed) {
-      return next(new ErrorResponse('Please wait before requesting another OTP', 429));
-    }
-
-    const otpCode = generateOTP();
-    const otpExpires = new Date(Date.now() + OTP_VALIDITY_MS);
-    const otpVerifier = hashOTP(otpCode);
-
-    user.otp = {
-      verifier: otpVerifier,
-      expiresAt: otpExpires,
-    };
-    await user.save();
-
-    // Send real/Ethereal email containing the verification OTP
-    await sendEmail({
+    const sendResult = await issueOtpForUser({
+      user,
       email: normalizedEmail,
+      name,
       subject: 'NovaTask - Verify Your Email',
-      html: `
-        <div style="font-family: sans-serif; max-width: 500px; margin: auto; padding: 20px; border: 1px solid #e4e4e7; border-radius: 12px; background: #ffffff;">
-          <h2 style="color: #6366f1; text-align: center; margin-bottom: 20px;">Verify Your Email Address</h2>
-          <p>Hi ${name || 'User'},</p>
-          <p>Thank you for signing up for NovaTask Workspace. To complete your registration, please enter the following One-Time Password (OTP) verification code:</p>
-          <div style="text-align: center; margin: 30px 0;">
-            <span style="font-family: monospace; font-size: 32px; font-weight: bold; letter-spacing: 4px; background: #f4f4f5; padding: 12px 24px; border-radius: 8px; color: #09090b; border: 1px solid #e4e4e7; display: inline-block;">${otpCode}</span>
-          </div>
-          <p style="color: #71717a; font-size: 12px; text-align: center;">This code is valid for 10 minutes. If you did not request this code, please ignore this email.</p>
-        </div>
-      `
+      heading: 'Verify Your Email Address',
+      intro: 'Thank you for signing up for NovaTask Workspace. To complete your registration, please enter the following One-Time Password (OTP) verification code:',
+      footer: 'This code is valid for 10 minutes. If you did not request this code, please ignore this email.',
     });
+    if (respondToOtpSendResult(next, sendResult)) return;
 
     res.status(200).json({
       success: true,
@@ -661,43 +692,16 @@ export const loginSendOtp = async (req, res, next) => {
       });
     }
 
-    let resendClaim;
-    try {
-      resendClaim = await claimOtpResend(user._id);
-    } catch {
-      return next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
-    }
-    if (!resendClaim.allowed) {
-      return next(new ErrorResponse('Please wait before requesting another OTP', 429));
-    }
-
-    const otpCode = generateOTP();
-const otpExpires = new Date(Date.now() + OTP_VALIDITY_MS);
-const otpVerifier = hashOTP(otpCode);
-
-user.otp = {
-  verifier: otpVerifier,
-  expiresAt: otpExpires,
-};
-
-    await user.save();
-
-    // Send email via nodemailer
-    await sendEmail({
+    const sendResult = await issueOtpForUser({
+      user,
       email: normalizedEmail,
+      name: user.name,
       subject: 'NovaTask - Login Verification Code',
-      html: `
-        <div style="font-family: sans-serif; max-width: 500px; margin: auto; padding: 20px; border: 1px solid #e4e4e7; border-radius: 12px; background: #ffffff;">
-          <h2 style="color: #6366f1; text-align: center; margin-bottom: 20px;">Your Login Verification Code</h2>
-          <p>Hi ${user.name || 'User'},</p>
-          <p>Use the following One-Time Password (OTP) code to log in to your NovaTask Workspace:</p>
-          <div style="text-align: center; margin: 30px 0;">
-            <span style="font-family: monospace; font-size: 32px; font-weight: bold; letter-spacing: 4px; background: #f4f4f5; padding: 12px 24px; border-radius: 8px; color: #09090b; border: 1px solid #e4e4e7; display: inline-block;">${otpCode}</span>
-          </div>
-          <p style="color: #71717a; font-size: 12px; text-align: center;">This code is valid for 10 minutes. If you did not request this login code, please secure your account.</p>
-        </div>
-      `
+      heading: 'Your Login Verification Code',
+      intro: 'Use the following One-Time Password (OTP) code to log in to your NovaTask Workspace:',
+      footer: 'This code is valid for 10 minutes. If you did not request this login code, please secure your account.',
     });
+    if (respondToOtpSendResult(next, sendResult)) return;
 
     res.status(200).json({
       success: true,

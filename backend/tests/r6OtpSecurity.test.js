@@ -5,12 +5,13 @@ import crypto from 'node:crypto';
 import express from 'express';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
+import nodemailer from 'nodemailer';
 
 import authRoutes from '../routes/authRoutes.js';
 import { errorHandler } from '../middleware/errorMiddleware.js';
 import User from '../models/User.js';
 import SecurityEvent from '../models/SecurityEvent.js';
-import { sendEmail } from '../utils/email.js';
+import { sendEmail, validateEmailConfiguration } from '../utils/email.js';
 import { claimOtpResend, getOtpHmacKey } from '../controllers/authController.js';
 import { generateAccessToken } from '../utils/jwt.js';
 
@@ -21,6 +22,11 @@ let baseUrl;
 const otpKey = Buffer.alloc(32, 7).toString('base64');
 const hmacOtp = (otp) =>
   crypto.createHmac('sha256', Buffer.from(otpKey, 'base64')).update(otp).digest('hex');
+
+const restoreEnv = (name, value) => {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+};
 
 const post = async (path, body) => {
   const response = await fetch(`${baseUrl}${path}`, {
@@ -215,7 +221,7 @@ test('R6: invalid OTP HMAC key fails closed', async () => {
   const originalKey = process.env.OTP_HMAC_KEY;
   process.env.OTP_HMAC_KEY = 'not-a-valid-key';
   assert.throws(getOtpHmacKey, /OTP_HMAC_KEY/);
-  process.env.OTP_HMAC_KEY = originalKey;
+  restoreEnv('OTP_HMAC_KEY', originalKey);
 });
 
 test('R6: Ethereal is disabled on Vercel', async () => {
@@ -231,9 +237,9 @@ test('R6: Ethereal is disabled on Vercel', async () => {
     sendEmail({ email: 'test@example.com', subject: 'test', html: '<p>test</p>' }),
     /SMTP configuration is unavailable/
   );
-  process.env.NODE_ENV = original.NODE_ENV;
-  process.env.ALLOW_ETHEREAL = original.ALLOW_ETHEREAL;
-  process.env.VERCEL = original.VERCEL;
+  restoreEnv('NODE_ENV', original.NODE_ENV);
+  restoreEnv('ALLOW_ETHEREAL', original.ALLOW_ETHEREAL);
+  restoreEnv('VERCEL', original.VERCEL);
 });
 
 test('R6: getMe returns only approved user fields', async () => {
@@ -252,4 +258,119 @@ test('R6: getMe returns only approved user fields', async () => {
     Object.keys(body.user).sort(),
     ['avatar', 'createdAt', 'email', 'id', 'isVerified', 'name'].sort()
   );
+});
+
+test('R6: email configuration accepts complete SMTP', () => {
+  const original = {
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_PORT: process.env.SMTP_PORT,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+    NODE_ENV: process.env.NODE_ENV,
+  };
+  process.env.SMTP_HOST = 'smtp.example.com';
+  process.env.SMTP_PORT = '587';
+  process.env.SMTP_USER = 'smtp-user';
+  process.env.SMTP_PASS = 'smtp-pass';
+  process.env.NODE_ENV = 'production';
+
+  assert.doesNotThrow(validateEmailConfiguration);
+
+  restoreEnv('SMTP_HOST', original.SMTP_HOST);
+  restoreEnv('SMTP_PORT', original.SMTP_PORT);
+  restoreEnv('SMTP_USER', original.SMTP_USER);
+  restoreEnv('SMTP_PASS', original.SMTP_PASS);
+  restoreEnv('NODE_ENV', original.NODE_ENV);
+});
+
+test('R6: email configuration rejects missing production SMTP', () => {
+  const original = {
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_PORT: process.env.SMTP_PORT,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+    NODE_ENV: process.env.NODE_ENV,
+  };
+  delete process.env.SMTP_HOST;
+  delete process.env.SMTP_PORT;
+  delete process.env.SMTP_USER;
+  delete process.env.SMTP_PASS;
+  process.env.NODE_ENV = 'production';
+
+  assert.throws(validateEmailConfiguration, /SMTP configuration is required in production/);
+
+  restoreEnv('SMTP_HOST', original.SMTP_HOST);
+  restoreEnv('SMTP_PORT', original.SMTP_PORT);
+  restoreEnv('SMTP_USER', original.SMTP_USER);
+  restoreEnv('SMTP_PASS', original.SMTP_PASS);
+  restoreEnv('NODE_ENV', original.NODE_ENV);
+});
+
+test('R6: sendEmail uses SMTP transport when configured', async () => {
+  const original = {
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_PORT: process.env.SMTP_PORT,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+    SMTP_SECURE: process.env.SMTP_SECURE,
+  };
+  process.env.SMTP_HOST = 'smtp.example.com';
+  process.env.SMTP_PORT = '587';
+  process.env.SMTP_USER = 'smtp-user';
+  process.env.SMTP_PASS = 'smtp-pass';
+  delete process.env.SMTP_SECURE;
+
+  const originalCreateTransport = nodemailer.createTransport;
+  let sent;
+  nodemailer.createTransport = () => ({
+    sendMail: async (options) => {
+      sent = options;
+    },
+  });
+
+  await sendEmail({ email: 'recipient@example.com', subject: 'test', html: '<p>test</p>' });
+  assert.equal(sent.to, 'recipient@example.com');
+  nodemailer.createTransport = originalCreateTransport;
+
+  restoreEnv('SMTP_HOST', original.SMTP_HOST);
+  restoreEnv('SMTP_PORT', original.SMTP_PORT);
+  restoreEnv('SMTP_USER', original.SMTP_USER);
+  restoreEnv('SMTP_PASS', original.SMTP_PASS);
+  restoreEnv('SMTP_SECURE', original.SMTP_SECURE);
+});
+
+test('R6: sendEmail uses explicitly enabled local Ethereal', async () => {
+  const original = {
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_PORT: process.env.SMTP_PORT,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+    ALLOW_ETHEREAL: process.env.ALLOW_ETHEREAL,
+    NODE_ENV: process.env.NODE_ENV,
+    VERCEL: process.env.VERCEL,
+  };
+  delete process.env.SMTP_HOST;
+  delete process.env.SMTP_PORT;
+  delete process.env.SMTP_USER;
+  delete process.env.SMTP_PASS;
+  process.env.ALLOW_ETHEREAL = 'true';
+  process.env.NODE_ENV = 'development';
+  delete process.env.VERCEL;
+
+  const originalCreateTransport = nodemailer.createTransport;
+  const originalCreateTestAccount = nodemailer.createTestAccount;
+  nodemailer.createTestAccount = async () => ({ user: 'ethereal-user', pass: 'ethereal-pass' });
+  nodemailer.createTransport = () => ({ sendMail: async () => {} });
+
+  await sendEmail({ email: 'recipient@example.com', subject: 'test', html: '<p>test</p>' });
+
+  nodemailer.createTransport = originalCreateTransport;
+  nodemailer.createTestAccount = originalCreateTestAccount;
+  restoreEnv('SMTP_HOST', original.SMTP_HOST);
+  restoreEnv('SMTP_PORT', original.SMTP_PORT);
+  restoreEnv('SMTP_USER', original.SMTP_USER);
+  restoreEnv('SMTP_PASS', original.SMTP_PASS);
+  restoreEnv('ALLOW_ETHEREAL', original.ALLOW_ETHEREAL);
+  restoreEnv('NODE_ENV', original.NODE_ENV);
+  restoreEnv('VERCEL', original.VERCEL);
 });
