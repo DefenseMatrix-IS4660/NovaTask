@@ -11,7 +11,8 @@ import { errorHandler } from '../middleware/errorMiddleware.js';
 import User from '../models/User.js';
 import SecurityEvent from '../models/SecurityEvent.js';
 import { sendEmail } from '../utils/email.js';
-import { claimOtpResend } from '../controllers/authController.js';
+import { claimOtpResend, getOtpHmacKey } from '../controllers/authController.js';
+import { generateAccessToken } from '../utils/jwt.js';
 
 let mongoServer;
 let server;
@@ -208,4 +209,47 @@ test('R6: unknown, wrong-code, and blocked-account verification replies are equi
     assert.equal(response.status, 400);
   }
   assert.ok(Math.max(...measured) - Math.min(...measured) < 500);
+});
+
+test('R6: invalid OTP HMAC key fails closed', async () => {
+  const originalKey = process.env.OTP_HMAC_KEY;
+  process.env.OTP_HMAC_KEY = 'not-a-valid-key';
+  assert.throws(getOtpHmacKey, /OTP_HMAC_KEY/);
+  process.env.OTP_HMAC_KEY = originalKey;
+});
+
+test('R6: Ethereal is disabled on Vercel', async () => {
+  const original = {
+    NODE_ENV: process.env.NODE_ENV,
+    ALLOW_ETHEREAL: process.env.ALLOW_ETHEREAL,
+    VERCEL: process.env.VERCEL,
+  };
+  process.env.NODE_ENV = 'development';
+  process.env.ALLOW_ETHEREAL = 'true';
+  process.env.VERCEL = '1';
+  await assert.rejects(
+    sendEmail({ email: 'test@example.com', subject: 'test', html: '<p>test</p>' }),
+    /SMTP configuration is unavailable/
+  );
+  process.env.NODE_ENV = original.NODE_ENV;
+  process.env.ALLOW_ETHEREAL = original.ALLOW_ETHEREAL;
+  process.env.VERCEL = original.VERCEL;
+});
+
+test('R6: getMe returns only approved user fields', async () => {
+  const user = await User.create({
+    name: 'Me User',
+    email: 'me-r6@example.com',
+    isVerified: true,
+  });
+  const token = generateAccessToken(user);
+  const response = await fetch(`${baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.deepEqual(
+    Object.keys(body.user).sort(),
+    ['avatar', 'createdAt', 'email', 'id', 'isVerified', 'name'].sort()
+  );
 });

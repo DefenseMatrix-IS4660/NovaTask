@@ -35,7 +35,7 @@ const generateOTP = () => {
 };
 
 // Get the separately managed OTP HMAC key
-const getOtpHmacKey = () => {
+export const getOtpHmacKey = () => {
   const key = process.env.OTP_HMAC_KEY;
 
   if (!key) {
@@ -138,6 +138,44 @@ const recordOtpFailureAtomically = async (userId) => {
     ],
     { new: true }
   );
+};
+
+const verifyOtpForAccount = async (normalizedEmail, otp, successReason) => {
+  const user = await User.findOne({ email: normalizedEmail })
+    .select('+otp.verifier +otp.expiresAt +otpAttempts +otpLockedUntil');
+
+  if (!user) return { status: 'invalid' };
+
+  const now = Date.now();
+  if (user.otpLockedUntil && new Date(user.otpLockedUntil).getTime() > now) {
+    return { status: 'invalid' };
+  }
+
+  const isExpired = !user.otp?.expiresAt ||
+    new Date(user.otp.expiresAt).getTime() <= now;
+  const isCodeMatch = user.otp ? verifyOTP(otp, user.otp.verifier) : false;
+
+  if (!user.otp || isExpired || !isCodeMatch) {
+    const failedState = await recordOtpFailureAtomically(user._id);
+    await recordSecurityEvent({
+      eventType: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'otp_account_lockout' : 'otp_verification_failed',
+      outcome: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'rejected' : 'failure',
+      reason: 'otp_verification_failed',
+      userId: user._id,
+    });
+    return { status: 'invalid' };
+  }
+
+  const consumedUser = await consumeOtpAtomically(user, user.otp.verifier);
+  if (!consumedUser) return { status: 'invalid' };
+
+  await recordSecurityEvent({
+    eventType: 'sign_in_success',
+    outcome: 'success',
+    reason: successReason,
+    userId: consumedUser._id,
+  });
+  return { status: 'valid', user: consumedUser };
 };
 
 export const claimOtpResend = async (userId) => {
@@ -298,63 +336,16 @@ export const verifyOtp = async (req, res, next) => {
       return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
 
-    let user;
+    let result;
     try {
-      user = await User.findOne({ email: normalizedEmail })
-        .select('+otp.verifier +otp.expiresAt +otpAttempts +otpLockedUntil');
+      result = await verifyOtpForAccount(normalizedEmail, otp, 'otp_registration');
     } catch {
       return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
-
-    if (!user) {
+    if (result.status !== 'valid') {
       return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
-
-    const now = new Date();
-    if (user.otpLockedUntil && new Date(user.otpLockedUntil).getTime() > now.getTime()) {
-      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
-    }
-
-const isExpired =
-  !user.otp?.expiresAt ||
-  new Date(user.otp.expiresAt).getTime() <= now.getTime();
-
-const isCodeMatch = user.otp
-  ? verifyOTP(otp, user.otp.verifier)
-  : false;
-
-    if (!user.otp || isExpired || !isCodeMatch) {
-      try {
-        const failedState = await recordOtpFailureAtomically(user._id);
-        await recordSecurityEvent({
-          eventType: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'otp_account_lockout' : 'otp_verification_failed',
-          outcome: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'rejected' : 'failure',
-          reason: 'otp_verification_failed',
-          userId: user._id,
-        });
-      } catch {
-        return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
-      }
-      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
-    }
-
-    // Success! Verify user and log in immediately (no password required)
-    let consumedUser;
-    try {
-      consumedUser = await consumeOtpAtomically(user, user.otp.verifier);
-    } catch {
-      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
-    }
-    if (!consumedUser) {
-      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
-    }
-    user = consumedUser;
-    await recordSecurityEvent({
-      eventType: 'sign_in_success',
-      outcome: 'success',
-      reason: 'otp_registration',
-      userId: user._id,
-    });
+    let user = result.user;
 
     const refreshToken = generateRefreshToken(user);
     user.refreshTokens = [hashToken(refreshToken)];
@@ -736,59 +727,16 @@ export const loginVerifyOtp = async (req, res, next) => {
       return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
 
-    let user;
+    let result;
     try {
-      user = await User.findOne({ email: normalizedEmail })
-        .select('+otp.verifier +otp.expiresAt +otpAttempts +otpLockedUntil');
+      result = await verifyOtpForAccount(normalizedEmail, otp, 'otp_login');
     } catch {
       return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
-
-    if (!user) {
+    if (result.status !== 'valid') {
       return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
-
-    const now = new Date();
-    if (user.otpLockedUntil && new Date(user.otpLockedUntil).getTime() > now.getTime()) {
-      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
-    }
-
-    const isExpired = !user.otp?.expiresAt ||
-      new Date(user.otp.expiresAt).getTime() <= Date.now();
-    const isCodeMatch = user.otp ? verifyOTP(otp, user.otp.verifier) : false;
-
-    if (!user.otp || isExpired || !isCodeMatch) {
-      try {
-        const failedState = await recordOtpFailureAtomically(user._id);
-        await recordSecurityEvent({
-          eventType: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'otp_account_lockout' : 'otp_verification_failed',
-          outcome: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'rejected' : 'failure',
-          reason: 'otp_verification_failed',
-          userId: user._id,
-        });
-      } catch {
-        return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
-      }
-      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
-    }
-
-    // Success! Clear OTP and mark verified (if not already)
-    let consumedUser;
-    try {
-      consumedUser = await consumeOtpAtomically(user, user.otp.verifier);
-    } catch {
-      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
-    }
-    if (!consumedUser) {
-      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
-    }
-    user = consumedUser;
-    await recordSecurityEvent({
-      eventType: 'sign_in_success',
-      outcome: 'success',
-      reason: 'otp_login',
-      userId: user._id,
-    });
+    let user = result.user;
 
     const refreshToken = generateRefreshToken(user);
     user.refreshTokens = [hashToken(refreshToken)]; // Reset active refresh tokens list on new OTP verify for security
