@@ -42,14 +42,14 @@ def _routes(seed):
         ('PUT', '/api/users/profile', {'name': 'ZAP Scanner'}),
         ('PUT', '/api/users/settings', {'theme': 'dark'}),
         ('PUT', '/api/users/settings/members', {
-            'members': [{'name': 'ZAP Teammate', 'email': 'zap.teammate@example.com', 'role': 'member'}],
+            'name': 'ZAP Teammate', 'email': 'zap.teammate@example.com', 'role': 'editor',
         }),
         ('GET', '/api/users/activities', None),
         ('GET', '/api/users/notifications', None),
         ('PUT', f'/api/users/notifications/{notification_id}/read', None),
         ('POST', '/api/voice/process', {'transcript': 'show my tasks'}),
-        ('POST', f'/api/voice/{NO_ID}/confirm', None),
-        ('POST', f'/api/voice/{NO_ID}/cancel', None),
+        ('POST', f'/api/voice/{NO_ID}/confirm', {}),
+        ('POST', f'/api/voice/{NO_ID}/cancel', {}),
         # Public routes
         ('POST', '/api/auth/register', {'name': 'ZAP Seed', 'email': 'zap.seed@example.com'}),
         ('POST', '/api/auth/login/send-otp', {'email': 'zap.seed@example.com'}),
