@@ -128,6 +128,8 @@ router.get('/google/callback', oauthCallbackLimiter, verifyOAuthState, passport.
       await req.user.save();
     }
 
+    // Set during the cross-site redirect back from Google, so sameSite must be 'lax';
+    // OTP sign-in (same-site POST in authController.js) uses 'strict'.
     res.cookie('refreshToken', refreshToken, {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',

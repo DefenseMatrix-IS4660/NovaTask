@@ -21,11 +21,11 @@ export const verifyGoogleProfile = async (accessToken, refreshToken, profile, do
     const avatar = profile?.photos?.[0] ? profile.photos[0].value : '';
 
     if (!googleId) {
-      return done(new Error('No Google ID returned from Google'), null);
+      return done(null, false, { message: 'No Google ID returned from Google' });
     }
 
     if (!email) {
-      return done(new Error('No email returned from Google'), null);
+      return done(null, false, { message: 'No email returned from Google' });
     }
 
     const normalizedEmail = email.toLowerCase();
@@ -53,7 +53,7 @@ export const verifyGoogleProfile = async (accessToken, refreshToken, profile, do
           userId: user._id,
           route: '/api/auth/google/callback',
         });
-        return done(new Error('Google account mismatch for this email'), null);
+        return done(null, false, { message: 'Google account mismatch for this email' });
       }
 
       if (!isGoogleEmailVerified(profile)) {
@@ -63,7 +63,7 @@ export const verifyGoogleProfile = async (accessToken, refreshToken, profile, do
           userId: user._id,
           route: '/api/auth/google/callback',
         });
-        return done(new Error('Google email is not verified'), null);
+        return done(null, false, { message: 'Google email is not verified' });
       }
 
       user.googleId = googleId;
@@ -83,7 +83,7 @@ export const verifyGoogleProfile = async (accessToken, refreshToken, profile, do
         reason: 'unverified_google_email_register',
         route: '/api/auth/google/callback',
       });
-      return done(new Error('Google email is not verified'), null);
+      return done(null, false, { message: 'Google email is not verified' });
     }
 
     if (isDbConnected) {

@@ -78,30 +78,6 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const loginOAuthMock = async (provider, email, name) => {
-    try {
-      const res = await api.post('/auth/oauth-mock', {
-        provider,
-        email,
-        name,
-        id: `mock_${provider}_${Date.now()}`
-      });
-      const { accessToken, user: loggedUser } = res.data;
-      localStorage.setItem('accessToken', accessToken);
-      setUser(loggedUser);
-
-      // Fetch settings
-      const userRes = await api.get('/auth/me');
-      setSettings(userRes.data.settings);
-
-      toast.success(`Logged in with ${provider.charAt(0).toUpperCase() + provider.slice(1)}`);
-      return { success: true };
-    } catch (error) {
-      toast.error('Social auth simulation failed.');
-      return { success: false };
-    }
-  };
-
   const register = async (name, email) => {
     try {
       const res = await api.post('/auth/register', { name, email });
@@ -228,7 +204,6 @@ export const AuthProvider = ({ children }) => {
         loading,
         isAuthenticated: !!user,
         login,
-        loginOAuthMock,
         register,
         verifyOtp,
         logout,
