@@ -90,14 +90,14 @@ NovaTask/
    ```
 
 3. **Configure Environment Variables**
-   Create a `.env` file in the `backend/` directory and configure the variables based on [backend/.env.example](file:///c:/Users/user/Desktop/NovaTask/backend/.env.example):
+   Create a `.env` file in the `backend/` directory and configure the variables based on [backend/.env.example](backend/.env.example):
    ```ini
    PORT=5000
    NODE_ENV=development
    CLIENT_URL=http://localhost:5173
    MONGODB_URI=mongodb://127.0.0.1:27017/novatask
-   JWT_ACCESS_SECRET=your_jwt_access_secret_here
-   JWT_REFRESH_SECRET=your_jwt_refresh_secret_here
+   JWT_ACCESS_SECRET=CHANGE_ME
+   JWT_REFRESH_SECRET=CHANGE_ME
    GOOGLE_CLIENT_ID=your_google_client_id
    GOOGLE_CLIENT_SECRET=your_google_client_secret
    GEMINI_API_KEY=your_gemini_api_key_here
@@ -106,6 +106,10 @@ NovaTask/
    SMTP_USER=your_email@gmail.com
    SMTP_PASS=your_app_password
    ```
+
+   Replace both JWT placeholders before startup. Generate each key separately with the command in the example file. Use a different pair per environment. Set both Google credentials to enable Google sign-in.
+
+   After exposure, replace the keys, restart all instances and run `cd backend` followed by `node scripts/revoke-sessions.js --confirm-all` with the intended database's MONGODB_URI. This clears all stored refresh sessions. Users must sign in again.
 
 4. **Run the Application**
    Launch both backend and frontend servers in development mode using the root workspace command:

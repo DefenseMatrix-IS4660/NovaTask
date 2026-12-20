@@ -1,0 +1,18 @@
+[extend]
+useDefault = true
+
+# Include short development keys that generic high-entropy rules can miss.
+[[rules]]
+id = "novatask-jwt-config"
+description = "JWT key committed in an environment file"
+path = '''\.env(?:\..+)?$'''
+regex = '''(?m)^\s*JWT_(?:ACCESS|REFRESH)_SECRET\s*=\s*["']?([^\s"'#]+)'''
+secretGroup = 1
+[[rules.allowlists]]
+regexes = ['''^CHANGE_ME$''']
+
+[[rules]]
+id = "novatask-secret-fallback"
+description = "Hard-coded fallback for a signing key or Google client secret"
+regex = '''process\.env\.(?:JWT_ACCESS_SECRET|JWT_REFRESH_SECRET|GOOGLE_CLIENT_SECRET)\s*(?:\|\||\?\?)\s*['"]([^'"]+)['"]'''
+secretGroup = 1

@@ -8,6 +8,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import cookieParser from 'cookie-parser';
+import { signingKeys } from './config/secrets.js';
 import connectDB from './config/db.js';
 import { errorHandler, ErrorResponse } from './middleware/errorMiddleware.js';
 import { apiLimiter } from './middleware/rateLimiter.js';
@@ -19,7 +20,8 @@ import taskRoutes from './routes/taskRoutes.js';
 import userRoutes from './routes/userRoutes.js';
 import voiceRoutes from './routes/voiceRoutes.js';
 
-// Connect to database
+// Fail before connecting to MongoDB, starting a listener or exporting the Vercel app.
+signingKeys();
 await connectDB();
 
 import passport from './config/passport.js';

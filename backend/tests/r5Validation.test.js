@@ -1,6 +1,7 @@
 // R5 / ISP-05 verification: tests T15 to T17 (risk assessment Table 15),
 // >5,000 character description check, User.js ReDoS-safe email regex, and voice body schema (T3-02).
 import { describe, test, before, after, beforeEach } from 'node:test';
+import { testSigningKeys } from './support/signingKeys.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import express from 'express';
@@ -47,7 +48,7 @@ const requestJson = async (path, { method = 'GET', user = owner, body } = {}) =>
 };
 
 before(async () => {
-  process.env.JWT_ACCESS_SECRET = 'r5-test-access-secret-0123456789abcdef';
+  Object.assign(process.env, testSigningKeys());
   mongoServer = await MongoMemoryServer.create();
   await mongoose.connect(mongoServer.getUri('r5_validation_test'));
 
