@@ -118,17 +118,18 @@ export const verifyGoogleProfile = async (accessToken, refreshToken, profile, do
   }
 };
 
-passport.use(
-  new GoogleStrategy(
-    {
-      clientID: process.env.GOOGLE_CLIENT_ID,
-      clientSecret: process.env.GOOGLE_CLIENT_SECRET || 'google_testing_client_secret_xyz',
-      callbackURL: '/api/auth/google/callback',
-      proxy: true,
-    },
-    verifyGoogleProfile
-  )
-);
+const clientID = process.env.GOOGLE_CLIENT_ID?.trim();
+const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+export const googleEnabled = [clientID, clientSecret].every(value => value && value !== 'CHANGE_ME');
+
+if (googleEnabled) {
+  passport.use(new GoogleStrategy({
+    clientID,
+    clientSecret,
+    callbackURL: '/api/auth/google/callback',
+    proxy: true,
+  }, verifyGoogleProfile));
+}
 
 passport.serializeUser((user, done) => {
   done(null, user.id || user._id);

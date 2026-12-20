@@ -50,8 +50,8 @@ jobs:
 
       - name: Generate one-off signing keys for this run
         run: |
-          access=$(openssl rand -hex 32)
-          refresh=$(openssl rand -hex 32)
+          access=$(openssl rand -base64 32)
+          refresh=$(openssl rand -base64 32)
           echo "::add-mask::$access"
           echo "::add-mask::$refresh"
           echo "JWT_ACCESS_SECRET=$access" >> "$GITHUB_ENV"

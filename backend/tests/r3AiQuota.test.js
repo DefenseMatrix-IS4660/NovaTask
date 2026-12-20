@@ -2,6 +2,7 @@
 // proposed in the R3 threat model (partial reservation failure, Gemini outage, shared limiter).
 // Runs against an in-memory MongoDB replica set, because the reservation uses a transaction.
 import { test, before, after, beforeEach } from 'node:test';
+import { testSigningKeys } from './support/signingKeys.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
@@ -111,7 +112,7 @@ before(async () => {
     VERCEL: '1', // import the app without starting its own listener
     NODE_ENV: 'test',
     GOOGLE_CLIENT_ID: 'test-google-client-id',
-    JWT_ACCESS_SECRET: 'r3-test-access-secret-0123456789abcdef',
+    ...testSigningKeys(),
     GEMINI_API_KEY: 'test-gemini-key',
   });
   globalThis.fetch = stubFetch;

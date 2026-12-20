@@ -14,6 +14,7 @@ import SecurityEvent from '../models/SecurityEvent.js';
 import { sendEmail, validateEmailConfiguration } from '../utils/email.js';
 import { claimOtpResend, getOtpHmacKey, issueOtpForUser } from '../controllers/authController.js';
 import { generateAccessToken } from '../utils/jwt.js';
+import { testSigningKeys } from './support/signingKeys.js';
 
 let mongoServer;
 let server;
@@ -39,8 +40,7 @@ const post = async (path, body) => {
 
 before(async () => {
   process.env.OTP_HMAC_KEY = otpKey;
-  process.env.JWT_ACCESS_SECRET = 'r6-test-access-secret';
-  process.env.JWT_REFRESH_SECRET = 'r6-test-refresh-secret';
+  Object.assign(process.env, testSigningKeys());
   process.env.NODE_ENV = 'test';
   mongoServer = await MongoMemoryServer.create();
   await mongoose.connect(mongoServer.getUri('r6_otp_test'));

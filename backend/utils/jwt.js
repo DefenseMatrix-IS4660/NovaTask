@@ -1,44 +1,34 @@
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
+import { signingKeys } from '../config/secrets.js';
 
 export const hashToken = (token) => {
   return crypto.createHash('sha256').update(token).digest('hex');
 };
 
-export const generateAccessToken = (user) => {
-  return jwt.sign(
-    { id: user._id, email: user.email },
-    process.env.JWT_ACCESS_SECRET || 'novatask_access_secret_key_12345',
-    { expiresIn: '1h' }
-  );
-};
+export const generateAccessToken = (user) => jwt.sign(
+  { id: user._id, email: user.email, purpose: 'access' },
+  signingKeys().access,
+  { algorithm: 'HS256', expiresIn: '1h' }
+);
 
-export const generateRefreshToken = (user) => {
-  return jwt.sign(
-    { id: user._id, jti: crypto.randomUUID() },
-    process.env.JWT_REFRESH_SECRET || 'novatask_refresh_secret_key_54321',
-    { expiresIn: '7d' }
-  );
-};
+export const generateRefreshToken = (user) => jwt.sign(
+  { id: user._id, jti: crypto.randomUUID(), purpose: 'refresh' },
+  signingKeys().refresh,
+  { algorithm: 'HS256', expiresIn: '7d' }
+);
 
-export const verifyAccessToken = (token) => {
+const verifyToken = (token, purpose) => {
+  const key = signingKeys()[purpose];
   try {
-    return jwt.verify(
-      token,
-      process.env.JWT_ACCESS_SECRET || 'novatask_access_secret_key_12345'
-    );
-  } catch (error) {
+    const claims = jwt.verify(token, key, { algorithms: ['HS256'] });
+    return claims.purpose === purpose && typeof claims.id === 'string' && Number.isFinite(claims.exp)
+      ? claims
+      : null;
+  } catch {
     return null;
   }
 };
 
-export const verifyRefreshToken = (token) => {
-  try {
-    return jwt.verify(
-      token,
-      process.env.JWT_REFRESH_SECRET || 'novatask_refresh_secret_key_54321'
-    );
-  } catch (error) {
-    return null;
-  }
-};
+export const verifyAccessToken = (token) => verifyToken(token, 'access');
+export const verifyRefreshToken = (token) => verifyToken(token, 'refresh');

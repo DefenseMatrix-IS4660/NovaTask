@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import express from 'express';
 import mongoose from 'mongoose';
-import passport from 'passport';
+import passport, { googleEnabled } from '../config/passport.js';
 import {
   register,
   verifyOtp,
@@ -100,7 +100,14 @@ export const verifyOAuthState = async (req, res, next) => {
   }
 };
 
-// Google OAuth routes
+// Keep email sign-in available when Google credentials are absent.
+router.use('/google', (req, res, next) => {
+  if (!googleEnabled) {
+    return next(new ErrorResponse('Google sign-in is unavailable', 503));
+  }
+  return next();
+});
+
 router.get('/google', initiateGoogleAuth);
 router.get('/google/callback', oauthCallbackLimiter, verifyOAuthState, passport.authenticate('google', {
   failureRedirect: `${process.env.CLIENT_URL || 'http://localhost:5173'}/login?error=auth_failed`,

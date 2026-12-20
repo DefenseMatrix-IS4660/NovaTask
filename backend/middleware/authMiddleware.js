@@ -1,4 +1,4 @@
-import jwt from 'jsonwebtoken';
+import { verifyAccessToken } from '../utils/jwt.js';
 import mongoose from 'mongoose';
 import User from '../models/User.js';
 import * as mockStore from '../utils/mockStore.js';
@@ -19,26 +19,23 @@ export const protect = async (req, res, next) => {
   }
 
   try {
-    const decoded = jwt.verify(
-      token,
-      process.env.JWT_ACCESS_SECRET || 'novatask_access_secret_key_12345'
-    );
-    
+    const decoded = verifyAccessToken(token);
+    if (!decoded) {
+      return next(new ErrorResponse('Not authorized to access this route', 401));
+    }
+
     let user;
     const isDbConnected = mongoose.connection.readyState === 1;
-    
-    console.log(`[AUTH PROTECT] isDbConnected: ${isDbConnected}, decoded ID: ${decoded.id}`);
 
     if (isDbConnected && mongoose.Types.ObjectId.isValid(decoded.id)) {
       user = await User.findById(decoded.id);
     } else {
       user = await mockStore.findUserById(decoded.id);
     }
-    
+
     req.user = user;
-    
+
     if (!req.user) {
-      console.log(`[AUTH PROTECT] User not found for ID: ${decoded.id}`);
       return next(new ErrorResponse('User no longer exists', 401));
     }
 
