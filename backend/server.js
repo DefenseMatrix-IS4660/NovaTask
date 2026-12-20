@@ -14,12 +14,13 @@ import { errorHandler, ErrorResponse } from './middleware/errorMiddleware.js';
 import { apiLimiter } from './middleware/rateLimiter.js';
 import { requireAuthUnlessPublic } from './config/publicRoutes.js';
 import { validateEmailConfiguration } from './utils/email.js';
+import { getOtpHmacKey } from './controllers/authController.js';
 
-if (
-  process.env.NODE_ENV !== 'test' &&
-  (process.env.NODE_ENV === 'production' || process.env.VERCEL)
-) {
-  validateEmailConfiguration();
+if (process.env.NODE_ENV !== 'test') {
+  if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
+    validateEmailConfiguration();
+  }
+  getOtpHmacKey();
 }
 
 // Route files

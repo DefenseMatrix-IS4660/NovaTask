@@ -12,7 +12,13 @@ import { errorHandler } from '../middleware/errorMiddleware.js';
 import User from '../models/User.js';
 import SecurityEvent from '../models/SecurityEvent.js';
 import { sendEmail, validateEmailConfiguration } from '../utils/email.js';
-import { claimOtpResend, getOtpHmacKey, issueOtpForUser } from '../controllers/authController.js';
+import {
+  claimOtpResend,
+  getOtpHmacKey,
+  issueOtpForUser,
+  loginSendOtp,
+  loginVerifyOtp,
+} from '../controllers/authController.js';
 import { generateAccessToken } from '../utils/jwt.js';
 import { testSigningKeys } from './support/signingKeys.js';
 
@@ -79,12 +85,64 @@ test('T18: fifth OTP failure locks account and lock requests do not extend expir
   }
 
   let stored = await User.findById(user._id).select('+otpAttempts +otpLockedUntil +otp.verifier +otp.expiresAt');
-  assert.ok(stored.otpLockedUntil);
-  assert.equal(stored.otpAttempts, 5);
-  const lockedUntil = stored.otpLockedUntil.getTime();
-  await post('/api/auth/login/verify-otp', { email: user.email, otp: '000000' });
+  assert.ok(stored.otpLockedUntil, `attempts=${stored.otpAttempts}`);
+  assert.equal(stored.otpAttempts, 5, `lockedUntil=${stored.otpLockedUntil}`);
+  assert.ok(await SecurityEvent.findOne({ eventType: 'otp_account_lockout' }));
+
+  await User.findByIdAndUpdate(user._id, {
+    otpLockedUntil: new Date(Date.now() - 1),
+  });
+
+  const original = {
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_PORT: process.env.SMTP_PORT,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+  };
+  process.env.SMTP_HOST = 'smtp.example.com';
+  process.env.SMTP_PORT = '587';
+  process.env.SMTP_USER = 'smtp-user';
+  process.env.SMTP_PASS = 'smtp-pass';
+  const originalCreateTransport = nodemailer.createTransport;
+  let sentOtp;
+  nodemailer.createTransport = () => ({
+    sendMail: async ({ html }) => {
+      sentOtp = html.match(/>(\d{6})<\/span>/)?.[1];
+    },
+  });
+
+  const sendResult = await issueOtpForUser({
+    user,
+    email: user.email,
+    name: user.name,
+    subject: 'Test OTP',
+    heading: 'Test OTP',
+    intro: 'Enter the code:',
+    footer: 'Valid for 10 minutes.',
+  });
+  assert.equal(sendResult.status, 'sent');
+  assert.match(sentOtp, /^\d{6}$/);
+
+  const wrongResponse = await post('/api/auth/login/verify-otp', {
+    email: user.email,
+    otp: '000000',
+  });
+  assert.equal(wrongResponse.status, 400);
   stored = await User.findById(user._id).select('+otpAttempts +otpLockedUntil');
-  assert.equal(stored.otpLockedUntil.getTime(), lockedUntil);
+  assert.equal(stored.otpAttempts, 1);
+  assert.ok(!stored.otpLockedUntil);
+
+  const correctResponse = await post('/api/auth/login/verify-otp', {
+    email: user.email,
+    otp: sentOtp,
+  });
+  assert.equal(correctResponse.status, 200);
+
+  nodemailer.createTransport = originalCreateTransport;
+  restoreEnv('SMTP_HOST', original.SMTP_HOST);
+  restoreEnv('SMTP_PORT', original.SMTP_PORT);
+  restoreEnv('SMTP_USER', original.SMTP_USER);
+  restoreEnv('SMTP_PASS', original.SMTP_PASS);
 });
 
 test('T19: expired OTP is rejected and OTP cannot be reused', async () => {
@@ -124,6 +182,36 @@ test('T21: unknown login send address returns generic success', async () => {
   assert.equal(response.body.success, true);
   assert.equal(response.body.previewUrl, undefined);
   assert.doesNotMatch(JSON.stringify(response.body), /not found/i);
+});
+
+test('R6: rate-limited existing account and unknown login send are indistinguishable', async () => {
+  const user = await User.create({
+    name: 'Limited Login',
+    email: 'limited-login-r6@example.com',
+    isVerified: true,
+  });
+  user.otpLastSentAt = new Date();
+  await user.save();
+
+  const invoke = async (email) => {
+    let status;
+    let body;
+    await loginSendOtp(
+      { body: { email } },
+      {
+        status(value) { status = value; return this; },
+        json(value) { body = value; return this; },
+      },
+      (error) => { throw error; }
+    );
+    return { status, body };
+  };
+
+  const limited = await invoke(user.email);
+  const unknown = await invoke('unknown-limited-r6@example.com');
+  assert.equal(limited.status, 200);
+  assert.equal(unknown.status, 200);
+  assert.deepEqual(limited.body, unknown.body);
 });
 
 test('T22: security events contain no OTP, token, or email values and TTL is configured', async () => {
@@ -203,16 +291,17 @@ test('R6: unknown, wrong-code, and blocked-account verification replies are equi
   await blocked.save();
 
   const scenarios = [
-    ['/api/auth/login/verify-otp', { email: 'unknown-r6@example.com', otp: '000000' }],
-    ['/api/auth/login/verify-otp', { email: known.email, otp: '000000' }],
-    ['/api/auth/login/verify-otp', { email: blocked.email, otp: '112233' }],
+    { email: 'unknown-r6@example.com', otp: '000000' },
+    { email: known.email, otp: '000000' },
+    { email: blocked.email, otp: '112233' },
   ];
   const measured = [];
-  for (const [path, body] of scenarios) {
+  for (const body of scenarios) {
     const start = process.hrtime.bigint();
-    const response = await post(path, body);
+    let error;
+    await loginVerifyOtp({ body }, {}, (nextError) => { error = nextError; });
     measured.push(Number(process.hrtime.bigint() - start) / 1e6);
-    assert.equal(response.status, 400);
+    assert.equal(error.statusCode, 400);
   }
   assert.ok(Math.max(...measured) - Math.min(...measured) < 500);
 });

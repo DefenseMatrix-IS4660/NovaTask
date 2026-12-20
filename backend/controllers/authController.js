@@ -111,7 +111,21 @@ const recordOtpFailureAtomically = async (userId) => {
       {
         $set: {
           _otpAttemptCount: {
-            $add: [{ $ifNull: ['$otpAttempts', 0] }, 1],
+            $add: [
+              {
+                $cond: [
+                  {
+                    $or: [
+                      { $eq: [{ $type: '$otpLockedUntil' }, 'missing'] },
+                      { $lt: [{ $ifNull: ['$otpLockedUntil', new Date(8640000000000000)] }, now] },
+                    ],
+                  },
+                  0,
+                  { $ifNull: ['$otpAttempts', 0] },
+                ],
+              },
+              1,
+            ],
           },
         },
       },
@@ -122,7 +136,7 @@ const recordOtpFailureAtomically = async (userId) => {
             $cond: [
               { $gte: ['$_otpAttemptCount', OTP_FAILURE_LIMIT] },
               lockedUntil,
-              { $ifNull: ['$otpLockedUntil', null] },
+              null,
             ],
           },
           otp: {
@@ -137,7 +151,7 @@ const recordOtpFailureAtomically = async (userId) => {
       { $unset: '_otpAttemptCount' },
     ],
     { new: true }
-  );
+  ).select('+otpAttempts +otpLockedUntil');
 };
 
 const verifyOtpForAccount = async (normalizedEmail, otp, successReason) => {
@@ -279,13 +293,16 @@ export const issueOtpForUser = async ({
   return { status: 'sent' };
 };
 
-const respondToOtpSendResult = (next, result) => {
+const respondToOtpSendResult = (res, next, result) => {
   if (result.status === 'unavailable') {
     next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
     return true;
   }
   if (result.status === 'limited') {
-    next(new ErrorResponse('Please wait before requesting another OTP', 429));
+    res.status(200).json({
+      success: true,
+      message: OTP_SEND_GENERIC_MESSAGE,
+    });
     return true;
   }
   return false;
@@ -337,7 +354,7 @@ export const register = async (req, res, next) => {
       intro: 'Thank you for signing up for NovaTask Workspace. To complete your registration, please enter the following One-Time Password (OTP) verification code:',
       footer: 'This code is valid for 10 minutes. If you did not request this code, please ignore this email.',
     });
-    if (respondToOtpSendResult(next, sendResult)) return;
+    if (respondToOtpSendResult(res, next, sendResult)) return;
 
     res.status(200).json({
       success: true,
@@ -701,7 +718,7 @@ export const loginSendOtp = async (req, res, next) => {
       intro: 'Use the following One-Time Password (OTP) code to log in to your NovaTask Workspace:',
       footer: 'This code is valid for 10 minutes. If you did not request this login code, please secure your account.',
     });
-    if (respondToOtpSendResult(next, sendResult)) return;
+    if (respondToOtpSendResult(res, next, sendResult)) return;
 
     res.status(200).json({
       success: true,

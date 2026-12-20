@@ -23,6 +23,7 @@ export const recordSecurityEvent = async ({
 }) => {
   const userHash = pseudonymizeUserId(userId);
   if (mongoose.connection.readyState !== 1) {
+    console.warn('Security event not recorded', { eventType, reason });
     return null;
   }
 
