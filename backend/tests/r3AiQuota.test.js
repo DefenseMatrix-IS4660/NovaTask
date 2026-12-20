@@ -491,3 +491,12 @@ test('SR3.2: while MongoDB is unavailable or failing, the limiter still counts (
   offline.fallback.shutdown?.();
   failing.fallback.shutdown?.();
 });
+
+test('SR3.2: the general API limit stays at 100 unless the scan environment raises it', async () => {
+  const { apiRateLimitMax } = await import('../middleware/rateLimiter.js');
+  assert.equal(apiRateLimitMax({}), 100);
+  assert.equal(apiRateLimitMax({ API_RATE_LIMIT_MAX: '100000' }), 100000);
+  for (const value of ['0', '-5', 'abc', '', '9007199254740993']) {
+    assert.equal(apiRateLimitMax({ API_RATE_LIMIT_MAX: value }), 100, `value ${value}`);
+  }
+});
