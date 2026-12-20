@@ -35,6 +35,14 @@ jobs:
       GOOGLE_CLIENT_ID: zap-scan-placeholder
       # The test database server used by the unit tests is not needed here
       MONGOMS_DISABLE_POSTINSTALL: '1'
+      # The API needs SMTP settings to start in production (ISP-06). Nothing listens on this port,
+      # so OTP sending fails safely with 503 and no email leaves the pipeline.
+      SMTP_HOST: 127.0.0.1
+      SMTP_PORT: '2525'
+      SMTP_USER: zap.scanner@example.com
+      # Raises the general API limit (100 requests per 15 minutes) for this disposable copy only,
+      # so the scanner's requests reach the routes it tests instead of stopping at 429
+      API_RATE_LIMIT_MAX: '100000'
     steps:
       - name: Check out the code
         uses: actions/checkout@v7
@@ -48,14 +56,19 @@ jobs:
             backend/package-lock.json
             frontend/package-lock.json
 
-      - name: Generate one-off signing keys for this run
+      - name: Generate one-off keys for this run
         run: |
           access=$(openssl rand -base64 32)
           refresh=$(openssl rand -base64 32)
-          echo "::add-mask::$access"
-          echo "::add-mask::$refresh"
+          otp=$(openssl rand -base64 32)
+          log=$(openssl rand -base64 32)
+          smtp=$(openssl rand -hex 16)
+          for value in "$access" "$refresh" "$otp" "$log" "$smtp"; do echo "::add-mask::$value"; done
           echo "JWT_ACCESS_SECRET=$access" >> "$GITHUB_ENV"
           echo "JWT_REFRESH_SECRET=$refresh" >> "$GITHUB_ENV"
+          echo "OTP_HMAC_KEY=$otp" >> "$GITHUB_ENV"
+          echo "SECURITY_LOG_KEY=$log" >> "$GITHUB_ENV"
+          echo "SMTP_PASS=$smtp" >> "$GITHUB_ENV"
 
       - name: Start the API
         working-directory: backend
@@ -84,19 +97,38 @@ jobs:
           cat backend.log frontend.log
           exit 1
 
-      # ZAP sends this token on every request, so it can test the routes that need sign-in
-      - name: Create a scan user and sign-in token
+      # ZAP sends this token on every request, so it can test the routes that need sign-in.
+      # The seed file gives .zap/seed_api.py real IDs to use; it holds no token.
+      - name: Create a scan user, test data and sign-in token
         working-directory: backend
         run: |
           token=$(node --input-type=module -e "
             import mongoose from 'mongoose';
+            import jwt from 'jsonwebtoken';
+            import { writeFileSync } from 'node:fs';
             import User from './models/User.js';
             import UserSettings from './models/UserSettings.js';
-            import { generateAccessToken } from './utils/jwt.js';
+            import Task from './models/Task.js';
+            import Notification from './models/Notification.js';
+            import { signingKeys } from './config/secrets.js';
             await mongoose.connect(process.env.MONGODB_URI);
             const user = await User.create({ name: 'ZAP Scanner', email: 'zap.scanner@example.com', isVerified: true });
             await UserSettings.create({ user: user._id });
-            process.stdout.write(generateAccessToken(user));
+            const [kept, removable] = await Task.create([
+              { user: user._id, title: 'ZAP task to update' },
+              { user: user._id, title: 'ZAP task to delete' },
+            ]);
+            const note = await Notification.create({ user: user._id, title: 'ZAP notice', message: 'Created for the DAST scan' });
+            writeFileSync('../.zap/seed.json', JSON.stringify({
+              taskId: String(kept._id), deleteTaskId: String(removable._id), notificationId: String(note._id),
+            }));
+            // Same claims as a normal access token, but valid for longer than the 90-minute job,
+            // so the full scan stays signed in until it ends
+            process.stdout.write(jwt.sign(
+              { id: String(user._id), email: user.email, purpose: 'access' },
+              signingKeys().access,
+              { algorithm: 'HS256', expiresIn: '3h' },
+            ));
             await mongoose.disconnect();
           ")
           echo "::add-mask::$token"
@@ -110,8 +142,9 @@ jobs:
           ZAP_AUTH_HEADER_SITE: localhost
         with:
           target: http://localhost:4173
-          # -j: also crawl with a browser (the front end is a single-page app); -a: include alpha rules
-          cmd_options: '-j -a'
+          # -j: also crawl with a browser (the front end is a single-page app); -a: include alpha rules;
+          # --hook: send one request to each API route first (.zap/seed_api.py)
+          cmd_options: '-j -a --hook=/zap/wrk/.zap/seed_api.py'
           allow_issue_writing: false
           artifact_name: zap-baseline-report
 
@@ -123,12 +156,13 @@ jobs:
           ZAP_AUTH_HEADER_SITE: localhost
         with:
           target: http://localhost:4173
-          cmd_options: '-j -a'
+          cmd_options: '-j -a --hook=/zap/wrk/.zap/seed_api.py'
           allow_issue_writing: false
           artifact_name: zap-full-report
 
+      # Kept only when a run fails, for debugging; a passing run uploads only the ZAP report
       - name: Keep the app logs
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: app-logs

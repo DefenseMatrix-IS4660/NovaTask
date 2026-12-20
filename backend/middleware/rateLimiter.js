@@ -1,9 +1,16 @@
 import rateLimit from 'express-rate-limit';
 import { MongoRateLimitStore } from './rateLimitStore.js';
 
+// 100 requests per 15 minutes. Only the disposable copy in the ZAP DAST workflow sets
+// API_RATE_LIMIT_MAX, so the scanner's requests reach the routes it tests.
+export const apiRateLimitMax = (env = process.env) => {
+  const configured = Number.parseInt(env.API_RATE_LIMIT_MAX ?? '', 10);
+  return Number.isSafeInteger(configured) && configured > 0 ? configured : 100;
+};
+
 export const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // Limit each IP to 100 requests per windowMs
+  max: apiRateLimitMax(), // Limit each IP per windowMs
   message: {
     success: false,
     error: 'Too many requests from this IP, please try again after 15 minutes',
