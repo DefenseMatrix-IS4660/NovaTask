@@ -12,11 +12,301 @@ import * as mockStore from '../utils/mockStore.js';
 import { sendEmail } from '../utils/email.js';
 import { recordSecurityEvent } from '../utils/securityEvent.js';
 
-// Helper to generate 6-digit OTP securely
-const generateOTP = () => crypto.randomInt(100000, 1000000).toString();
+const OTP_VALIDITY_MS = 10 * 60 * 1000;
+const OTP_FAILURE_LIMIT = 5;
+const OTP_LOCKOUT_MS = 15 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+const OTP_RESEND_LIMIT = 5;
+const OTP_RESEND_WINDOW_MS = 60 * 60 * 1000;
+const OTP_SEND_GENERIC_MESSAGE = 'If the account is eligible, a verification code has been sent.';
+const OTP_VERIFY_GENERIC_ERROR = 'Invalid or expired OTP code';
 
-// Helper to hash OTP code using SHA-256
-const hashOTP = (otp) => crypto.createHash('sha256').update(otp).digest('hex');
+const stripBase64Padding = (value) => {
+  let result = value;
+  while (result.endsWith('=')) {
+    result = result.slice(0, -1);
+  }
+  return result;
+};
+
+// Generate a cryptographically secure six-digit OTP
+const generateOTP = () => {
+  return crypto.randomInt(100000, 1000000).toString();
+};
+
+// Get the separately managed OTP HMAC key
+export const getOtpHmacKey = () => {
+  const key = process.env.OTP_HMAC_KEY;
+
+  if (!key) {
+    throw new Error('OTP_HMAC_KEY is not configured');
+  }
+
+  const keyBuffer = Buffer.from(key, 'base64');
+  const canonicalKey = stripBase64Padding(keyBuffer.toString('base64'));
+  const suppliedKey = stripBase64Padding(key.trim());
+
+  if (suppliedKey !== canonicalKey || keyBuffer.length !== 32) {
+    throw new Error('OTP_HMAC_KEY must decode to exactly 32 bytes');
+  }
+
+  return keyBuffer;
+};
+
+// Generate an HMAC-SHA-256 verifier
+const hashOTP = (otp) => {
+  return crypto
+    .createHmac('sha256', getOtpHmacKey())
+    .update(otp)
+    .digest('hex');
+};
+
+// Compare OTP verifiers using constant-time comparison
+const verifyOTP = (otp, storedVerifier) => {
+  if (
+    typeof storedVerifier !== 'string' ||
+    !/^[a-f0-9]{64}$/i.test(storedVerifier)
+  ) {
+    return false;
+  }
+
+  const expected = Buffer.from(hashOTP(otp), 'hex');
+  const actual = Buffer.from(storedVerifier, 'hex');
+
+  return (
+    actual.length === expected.length &&
+    crypto.timingSafeEqual(actual, expected)
+  );
+};
+
+const consumeOtpAtomically = async (user, expectedVerifier) => {
+  return User.findOneAndUpdate(
+    {
+      _id: user._id,
+      'otp.verifier': expectedVerifier,
+      'otp.expiresAt': { $gt: new Date() },
+    },
+    {
+      $set: { isVerified: true, otpAttempts: 0 },
+      $unset: { otp: '', otpLockedUntil: '' },
+    },
+    { new: true, runValidators: true }
+  );
+};
+
+const recordOtpFailureAtomically = async (userId) => {
+  const now = new Date();
+  const lockedUntil = new Date(now.getTime() + OTP_LOCKOUT_MS);
+
+  return User.findOneAndUpdate(
+    {
+      _id: userId,
+      $or: [
+        { otpLockedUntil: { $exists: false } },
+        { otpLockedUntil: null },
+        { otpLockedUntil: { $lte: now } },
+      ],
+    },
+    [
+      {
+        $set: {
+          _otpAttemptCount: {
+            $add: [
+              {
+                $cond: [
+                  {
+                    $or: [
+                      { $eq: [{ $type: '$otpLockedUntil' }, 'missing'] },
+                      { $lt: [{ $ifNull: ['$otpLockedUntil', new Date(8640000000000000)] }, now] },
+                    ],
+                  },
+                  0,
+                  { $ifNull: ['$otpAttempts', 0] },
+                ],
+              },
+              1,
+            ],
+          },
+        },
+      },
+      {
+        $set: {
+          otpAttempts: '$_otpAttemptCount',
+          otpLockedUntil: {
+            $cond: [
+              { $gte: ['$_otpAttemptCount', OTP_FAILURE_LIMIT] },
+              lockedUntil,
+              null,
+            ],
+          },
+          otp: {
+            $cond: [
+              { $gte: ['$_otpAttemptCount', OTP_FAILURE_LIMIT] },
+              {},
+              '$otp',
+            ],
+          },
+        },
+      },
+      { $unset: '_otpAttemptCount' },
+    ],
+    { new: true }
+  ).select('+otpAttempts +otpLockedUntil');
+};
+
+const verifyOtpForAccount = async (normalizedEmail, otp, successReason) => {
+  const user = await User.findOne({ email: normalizedEmail })
+    .select('+otp.verifier +otp.expiresAt +otpAttempts +otpLockedUntil');
+
+  if (!user) return { status: 'invalid' };
+
+  const now = Date.now();
+  if (user.otpLockedUntil && new Date(user.otpLockedUntil).getTime() > now) {
+    return { status: 'invalid' };
+  }
+
+  const isExpired = !user.otp?.expiresAt ||
+    new Date(user.otp.expiresAt).getTime() <= now;
+  const isCodeMatch = user.otp ? verifyOTP(otp, user.otp.verifier) : false;
+
+  if (!user.otp || isExpired || !isCodeMatch) {
+    const failedState = await recordOtpFailureAtomically(user._id);
+    await recordSecurityEvent({
+      eventType: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'otp_account_lockout' : 'otp_verification_failed',
+      outcome: failedState?.otpAttempts >= OTP_FAILURE_LIMIT ? 'rejected' : 'failure',
+      reason: 'otp_verification_failed',
+      userId: user._id,
+    });
+    return { status: 'invalid' };
+  }
+
+  const consumedUser = await consumeOtpAtomically(user, user.otp.verifier);
+  if (!consumedUser) return { status: 'invalid' };
+
+  await recordSecurityEvent({
+    eventType: 'sign_in_success',
+    outcome: 'success',
+    reason: successReason,
+    userId: consumedUser._id,
+  });
+  return { status: 'valid', user: consumedUser };
+};
+
+export const claimOtpResend = async (userId) => {
+  const now = Date.now();
+  const cutoff = new Date(now - OTP_RESEND_WINDOW_MS);
+  const cooldownCutoff = new Date(now - OTP_RESEND_COOLDOWN_MS);
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const user = await User.findById(userId)
+      .select('+otpLastSentAt +otpResendTimestamps');
+    if (!user) return { allowed: false, unavailable: false };
+
+    const lastSentAt = user.otpLastSentAt ? new Date(user.otpLastSentAt).getTime() : 0;
+    if (lastSentAt > cooldownCutoff.getTime()) {
+      return { allowed: false, unavailable: false };
+    }
+
+    const timestamps = (user.otpResendTimestamps || [])
+      .map((timestamp) => new Date(timestamp).getTime())
+      .filter((timestamp) => timestamp >= cutoff.getTime());
+    if (timestamps.length >= OTP_RESEND_LIMIT) {
+      return { allowed: false, unavailable: false };
+    }
+
+    const sentAt = new Date(now);
+    const claimed = await User.findOneAndUpdate(
+      {
+        _id: userId,
+        otpLastSentAt: user.otpLastSentAt || null,
+        otpResendTimestamps: user.otpResendTimestamps || [],
+      },
+      [
+        {
+          $set: {
+            otpLastSentAt: sentAt,
+            otpResendTimestamps: {
+              $concatArrays: [
+                {
+                  $filter: {
+                    input: { $ifNull: ['$otpResendTimestamps', []] },
+                    as: 'timestamp',
+                    cond: { $gte: ['$$timestamp', cutoff] },
+                  },
+                },
+                [sentAt],
+              ],
+            },
+          },
+        },
+      ],
+      { new: true }
+    );
+    if (claimed) return { allowed: true, unavailable: false };
+  }
+
+  return { allowed: false, unavailable: false };
+};
+
+const otpEmailHtml = ({ name, heading, intro, footer }) => `
+  <div style="font-family: sans-serif; max-width: 500px; margin: auto; padding: 20px; border: 1px solid #e4e4e7; border-radius: 12px; background: #ffffff;">
+    <h2 style="color: #6366f1; text-align: center; margin-bottom: 20px;">${heading}</h2>
+    <p>Hi ${name || 'User'},</p>
+    <p>${intro}</p>
+    <div style="text-align: center; margin: 30px 0;">
+      <span style="font-family: monospace; font-size: 32px; font-weight: bold; letter-spacing: 4px; background: #f4f4f5; padding: 12px 24px; border-radius: 8px; color: #09090b; border: 1px solid #e4e4e7; display: inline-block;">{{OTP}}</span>
+    </div>
+    <p style="color: #71717a; font-size: 12px; text-align: center;">${footer}</p>
+  </div>
+`;
+
+export const issueOtpForUser = async ({
+  user,
+  email,
+  name,
+  subject,
+  heading,
+  intro,
+  footer,
+}) => {
+  let resendClaim;
+  try {
+    resendClaim = await claimOtpResend(user._id);
+  } catch {
+    return { status: 'unavailable' };
+  }
+  if (!resendClaim.allowed) return { status: 'limited' };
+
+  const otpCode = generateOTP();
+  user.otp = {
+    verifier: hashOTP(otpCode),
+    expiresAt: new Date(Date.now() + OTP_VALIDITY_MS),
+  };
+  await user.save();
+
+  const html = otpEmailHtml({ name, heading, intro, footer }).replace('{{OTP}}', otpCode);
+  try {
+    await sendEmail({ email, subject, html });
+  } catch {
+    return { status: 'unavailable' };
+  }
+  return { status: 'sent' };
+};
+
+const respondToOtpSendResult = (res, next, result) => {
+  if (result.status === 'unavailable') {
+    next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
+    return true;
+  }
+  if (result.status === 'limited') {
+    res.status(200).json({
+      success: true,
+      message: OTP_SEND_GENERIC_MESSAGE,
+    });
+    return true;
+  }
+  return false;
+};
 
 const objectIdSchema = z.string().length(24).regex(/^[a-f\d]{24}$/i);
 
@@ -35,69 +325,40 @@ export const register = async (req, res, next) => {
     const normalizedEmail = email.toLowerCase();
     const isDbConnected = mongoose.connection.readyState === 1;
 
-    let user;
-    if (isDbConnected) {
-      user = await User.findOne({ email: normalizedEmail });
-    } else {
-      user = await mockStore.findUserByEmail(normalizedEmail);
+    if (!isDbConnected) {
+      return next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
     }
+
+    let user;
+    user = await User.findOne({ email: normalizedEmail });
 
     if (user && user.isVerified) {
-      return next(new ErrorResponse('User already exists and is verified', 400));
+      return res.status(200).json({
+        success: true,
+        message: OTP_SEND_GENERIC_MESSAGE,
+      });
     }
 
-    const otpCode = generateOTP();
-    const otpExpires = new Date(Date.now() + 30 * 60 * 1000); // 30 mins
-    const hashedOtp = hashOTP(otpCode);
-
-    if (user) {
-      user.name = name;
-      user.otp = { code: hashedOtp, expiresAt: otpExpires };
-      if (isDbConnected) {
-        await user.save();
-      } else {
-        await mockStore.saveUser(user);
-      }
+    if (!user) {
+      user = await User.create({ name, email: normalizedEmail });
     } else {
-      if (isDbConnected) {
-        user = await User.create({
-          name,
-          email: normalizedEmail,
-          otp: { code: hashedOtp, expiresAt: otpExpires },
-        });
-      } else {
-        user = await mockStore.createUser({
-          name,
-          email,
-          isVerified: false,
-        });
-        user.otp = { code: hashedOtp, expiresAt: otpExpires };
-        await mockStore.saveUser(user);
-      }
+      user.name = name;
     }
 
-    // Send real/Ethereal email containing the verification OTP
-    const emailResult = await sendEmail({
+    const sendResult = await issueOtpForUser({
+      user,
       email: normalizedEmail,
+      name,
       subject: 'NovaTask - Verify Your Email',
-      html: `
-        <div style="font-family: sans-serif; max-width: 500px; margin: auto; padding: 20px; border: 1px solid #e4e4e7; border-radius: 12px; background: #ffffff;">
-          <h2 style="color: #6366f1; text-align: center; margin-bottom: 20px;">Verify Your Email Address</h2>
-          <p>Hi ${name || 'User'},</p>
-          <p>Thank you for signing up for NovaTask Workspace. To complete your registration, please enter the following One-Time Password (OTP) verification code:</p>
-          <div style="text-align: center; margin: 30px 0;">
-            <span style="font-family: monospace; font-size: 32px; font-weight: bold; letter-spacing: 4px; background: #f4f4f5; padding: 12px 24px; border-radius: 8px; color: #09090b; border: 1px solid #e4e4e7; display: inline-block;">${otpCode}</span>
-          </div>
-          <p style="color: #71717a; font-size: 12px; text-align: center;">This code is valid for 10 minutes. If you did not request this code, please ignore this email.</p>
-        </div>
-      `
+      heading: 'Verify Your Email Address',
+      intro: 'Thank you for signing up for NovaTask Workspace. To complete your registration, please enter the following One-Time Password (OTP) verification code:',
+      footer: 'This code is valid for 10 minutes. If you did not request this code, please ignore this email.',
     });
+    if (respondToOtpSendResult(res, next, sendResult)) return;
 
     res.status(200).json({
       success: true,
-      message: 'Verification OTP sent to email. Please verify to continue.',
-      email: normalizedEmail,
-      previewUrl: emailResult?.previewUrl || undefined,
+      message: OTP_SEND_GENERIC_MESSAGE,
     });
   } catch (error) {
     next(error);
@@ -119,31 +380,20 @@ export const verifyOtp = async (req, res, next) => {
     const normalizedEmail = email.toLowerCase();
     const isDbConnected = mongoose.connection.readyState === 1;
 
-    let user;
-    if (isDbConnected) {
-      user = await User.findOne({ email: normalizedEmail });
-    } else {
-      user = await mockStore.findUserByEmail(normalizedEmail);
+    if (!isDbConnected) {
+      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
 
-    if (!user) {
-      return next(new ErrorResponse('User not found', 404));
+    let result;
+    try {
+      result = await verifyOtpForAccount(normalizedEmail, otp, 'otp_registration');
+    } catch {
+      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
-
-    // Allow 10 minutes clock skew grace period between database and server
-    const clockSkewGraceMs = 10 * 60 * 1000;
-    const isExpired = user.otp ? (Date.now() - clockSkewGraceMs > new Date(user.otp.expiresAt).getTime()) : true;
-    const isCodeMatch = user.otp ? (user.otp.code === hashOTP(otp)) : false;
-
-    console.log(`[VERIFY OTP] Email: ${normalizedEmail}, Has OTP: ${!!user.otp}, Code Matches: ${isCodeMatch}, Expired: ${isExpired}, Server Time: ${new Date().toISOString()}, OTP Expires At: ${user.otp?.expiresAt ? new Date(user.otp.expiresAt).toISOString() : 'N/A'}`);
-
-    if (!user.otp || !isCodeMatch || isExpired) {
-      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+    if (result.status !== 'valid') {
+      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
-
-    // Success! Verify user and log in immediately (no password required)
-    user.isVerified = true;
-    user.otp = undefined;
+    let user = result.user;
 
     const refreshToken = generateRefreshToken(user);
     user.refreshTokens = [hashToken(refreshToken)];
@@ -415,7 +665,14 @@ export const getMe = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      user,
+      user: {
+        id: user._id,
+        name: user.name,
+        email: user.email,
+        avatar: user.avatar || '',
+        isVerified: user.isVerified,
+        createdAt: user.createdAt,
+      },
       settings,
     });
   } catch (error) {
@@ -438,51 +695,34 @@ export const loginSendOtp = async (req, res, next) => {
     const normalizedEmail = email.toLowerCase();
     const isDbConnected = mongoose.connection.readyState === 1;
 
-    let user;
-    if (isDbConnected) {
-      user = await User.findOne({ email: normalizedEmail });
-    } else {
-      user = await mockStore.findUserByEmail(normalizedEmail);
+    if (!isDbConnected) {
+      return next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
     }
+
+    let user;
+    user = await User.findOne({ email: normalizedEmail });
 
     if (!user) {
-      return next(new ErrorResponse('Account not found with this email', 404));
+      return res.status(200).json({
+        success: true,
+        message: OTP_SEND_GENERIC_MESSAGE,
+      });
     }
 
-    const otpCode = generateOTP();
-    const otpExpires = new Date(Date.now() + 30 * 60 * 1000); // 30 mins
-    const hashedOtp = hashOTP(otpCode);
-
-    user.otp = { code: hashedOtp, expiresAt: otpExpires };
-
-    if (isDbConnected) {
-      await user.save();
-    } else {
-      await mockStore.saveUser(user);
-    }
-
-    // Send email via nodemailer
-    const emailResult = await sendEmail({
+    const sendResult = await issueOtpForUser({
+      user,
       email: normalizedEmail,
+      name: user.name,
       subject: 'NovaTask - Login Verification Code',
-      html: `
-        <div style="font-family: sans-serif; max-width: 500px; margin: auto; padding: 20px; border: 1px solid #e4e4e7; border-radius: 12px; background: #ffffff;">
-          <h2 style="color: #6366f1; text-align: center; margin-bottom: 20px;">Your Login Verification Code</h2>
-          <p>Hi ${user.name || 'User'},</p>
-          <p>Use the following One-Time Password (OTP) code to log in to your NovaTask Workspace:</p>
-          <div style="text-align: center; margin: 30px 0;">
-            <span style="font-family: monospace; font-size: 32px; font-weight: bold; letter-spacing: 4px; background: #f4f4f5; padding: 12px 24px; border-radius: 8px; color: #09090b; border: 1px solid #e4e4e7; display: inline-block;">${otpCode}</span>
-          </div>
-          <p style="color: #71717a; font-size: 12px; text-align: center;">This code is valid for 10 minutes. If you did not request this login code, please secure your account.</p>
-        </div>
-      `
+      heading: 'Your Login Verification Code',
+      intro: 'Use the following One-Time Password (OTP) code to log in to your NovaTask Workspace:',
+      footer: 'This code is valid for 10 minutes. If you did not request this login code, please secure your account.',
     });
+    if (respondToOtpSendResult(res, next, sendResult)) return;
 
     res.status(200).json({
       success: true,
-      message: 'Login OTP verification email sent.',
-      email: normalizedEmail,
-      previewUrl: emailResult?.previewUrl || undefined,
+      message: OTP_SEND_GENERIC_MESSAGE,
     });
   } catch (error) {
     next(error);
@@ -504,31 +744,20 @@ export const loginVerifyOtp = async (req, res, next) => {
     const normalizedEmail = email.toLowerCase();
     const isDbConnected = mongoose.connection.readyState === 1;
 
-    let user;
-    if (isDbConnected) {
-      user = await User.findOne({ email: normalizedEmail });
-    } else {
-      user = await mockStore.findUserByEmail(normalizedEmail);
+    if (!isDbConnected) {
+      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
 
-    if (!user) {
-      return next(new ErrorResponse('User not found', 404));
+    let result;
+    try {
+      result = await verifyOtpForAccount(normalizedEmail, otp, 'otp_login');
+    } catch {
+      return next(new ErrorResponse('OTP verification is temporarily unavailable', 503));
     }
-
-    // Allow 10 minutes clock skew grace period between database and server
-    const clockSkewGraceMs = 10 * 60 * 1000;
-    const isExpired = user.otp ? (Date.now() - clockSkewGraceMs > new Date(user.otp.expiresAt).getTime()) : true;
-    const isCodeMatch = user.otp ? (user.otp.code === hashOTP(otp)) : false;
-
-    console.log(`[VERIFY LOGIN OTP] Email: ${normalizedEmail}, Has OTP: ${!!user.otp}, Code Matches: ${isCodeMatch}, Expired: ${isExpired}, Server Time: ${new Date().toISOString()}, OTP Expires At: ${user.otp?.expiresAt ? new Date(user.otp.expiresAt).toISOString() : 'N/A'}`);
-
-    if (!user.otp || !isCodeMatch || isExpired) {
-      return next(new ErrorResponse('Invalid or expired OTP code', 400));
+    if (result.status !== 'valid') {
+      return next(new ErrorResponse(OTP_VERIFY_GENERIC_ERROR, 400));
     }
-
-    // Success! Clear OTP and mark verified (if not already)
-    user.isVerified = true;
-    user.otp = undefined;
+    let user = result.user;
 
     const refreshToken = generateRefreshToken(user);
     user.refreshTokens = [hashToken(refreshToken)]; // Reset active refresh tokens list on new OTP verify for security

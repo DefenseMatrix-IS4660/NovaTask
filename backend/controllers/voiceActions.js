@@ -4,6 +4,7 @@ import PendingAction from '../models/PendingAction.js';
 import Task from '../models/Task.js';
 import { createTaskSchema } from '../validators/taskValidator.js';
 import { createTask, updateTask, deleteTask } from './taskController.js';
+import { recordSecurityEvent } from '../utils/securityEvent.js';
 
 const title = z.string().trim().min(1).max(100);
 const objectId = z.string().length(24).regex(/^[a-f\d]{24}$/i)
@@ -37,9 +38,15 @@ const schemas = new Map(Object.entries({
     target.extend({ field: z.literal(field), value }))),
 }));
 
-// ISP-06 handoff: replace this sink with R6's SecurityEvent writer when available.
 function audit(action, decision) {
   console.info('[ISP-04]', { action: schemas.has(action) ? action : 'unknown', decision });
+  if (decision === 'rejected') {
+    void recordSecurityEvent({
+      eventType: 'assistant_action_rejected',
+      outcome: 'rejected',
+      reason: schemas.has(action) ? action : 'unknown',
+    });
+  }
 }
 
 export function rejectVoice(res, action, status = 400) {
