@@ -2,6 +2,7 @@
 // proposed in the R2 section 4 (simultaneous refreshes, Google ID mismatch, verified email,
 // OAuth state single-use browser binding, public route allowlist, fail-closed rate limiters).
 import { describe, test, before, after, beforeEach } from 'node:test';
+import { testSigningKeys } from './support/signingKeys.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
@@ -124,8 +125,7 @@ describe('R2 / ISP-02 Authentication and Sessions', () => {
       NODE_ENV: 'test',
       GOOGLE_CLIENT_ID: 'test-google-client-id',
       GOOGLE_CLIENT_SECRET: 'test-google-client-secret',
-      JWT_ACCESS_SECRET: 'r2-test-access-secret-0123456789abcdef',
-      JWT_REFRESH_SECRET: 'r2-test-refresh-secret-0123456789abcdef',
+      ...testSigningKeys(),
       CLIENT_URL: 'http://localhost:5173',
     });
 

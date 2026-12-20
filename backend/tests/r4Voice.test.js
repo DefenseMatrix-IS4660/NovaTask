@@ -1,4 +1,5 @@
 import { test, before, after, beforeEach } from 'node:test';
+import { testSigningKeys } from './support/signingKeys.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import express from 'express';
@@ -16,7 +17,7 @@ const http = globalThis.fetch;
 let db, server, owner, other, task, parts, payload;
 before(async () => {
   Object.assign(process.env, {
-    JWT_ACCESS_SECRET: 'r4-test-only', GEMINI_API_KEY: 'mock',
+    ...testSigningKeys(), GEMINI_API_KEY: 'mock',
     GEMINI_DAILY_LIMIT: '1000', GEMINI_MINUTE_LIMIT: '100', AI_EXPECTED_USERS: '10',
   });
   db = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
