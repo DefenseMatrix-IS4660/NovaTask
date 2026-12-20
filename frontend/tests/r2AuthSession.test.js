@@ -30,6 +30,7 @@ describe('R2 / ISP-02 Frontend Auth and Session Hardening', () => {
     );
     assert.doesNotMatch(authContextSource, /params\.get\(\s*['"]token['"]\s*\)/);
     assert.doesNotMatch(authContextSource, /window\.location\.search/);
+    assert.doesNotMatch(authContextSource, /loginOAuthMock/);
     assert.match(authContextSource, /consumeOAuthCookieToken/);
   });
 

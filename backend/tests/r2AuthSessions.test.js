@@ -105,7 +105,7 @@ let verifyGoogleProfile;
 
 const runVerifyGoogle = (profile) =>
   new Promise((resolve) => {
-    verifyGoogleProfile('access', 'refresh', profile, (err, user) => resolve({ err, user }));
+    verifyGoogleProfile('access', 'refresh', profile, (err, user, info) => resolve({ err, user, info }));
   });
 
 describe('R2 / ISP-02 Authentication and Sessions', () => {
@@ -274,7 +274,9 @@ describe('R2 / ISP-02 Authentication and Sessions', () => {
       displayName: 'Unverified User',
       emails: [{ value: 'unverified@example.com', verified: false }],
     });
-    assert.match(unverifiedNew.err?.message || '', /not verified/i);
+    assert.equal(unverifiedNew.err, null);
+    assert.equal(unverifiedNew.user, false);
+    assert.match(unverifiedNew.info?.message || '', /not verified/i);
     assert.equal(await User.findOne({ email: 'unverified@example.com' }), null);
 
     // 2. Creates new user when Google reports a verified email
@@ -303,8 +305,9 @@ describe('R2 / ISP-02 Authentication and Sessions', () => {
       displayName: 'Attacker',
       emails: [{ value: 'alice@example.com', verified: true }],
     });
-    assert.match(mismatch.err?.message || '', /mismatch/i);
-    assert.equal(mismatch.user, null);
+    assert.equal(mismatch.err, null);
+    assert.equal(mismatch.user, false);
+    assert.match(mismatch.info?.message || '', /mismatch/i);
     const mismatchEvent = await SecurityEvent.findOne({ eventType: 'google_id_mismatch' }).lean();
     assert.ok(mismatchEvent);
 
@@ -319,7 +322,9 @@ describe('R2 / ISP-02 Authentication and Sessions', () => {
       displayName: 'Bob',
       emails: [{ value: 'bob@example.com', verified: false }],
     });
-    assert.match(unverifiedLink.err?.message || '', /not verified/i);
+    assert.equal(unverifiedLink.err, null);
+    assert.equal(unverifiedLink.user, false);
+    assert.match(unverifiedLink.info?.message || '', /not verified/i);
     assert.equal((await User.findById(emailUser._id)).googleId, undefined);
 
     const verifiedLink = await runVerifyGoogle({
@@ -330,11 +335,65 @@ describe('R2 / ISP-02 Authentication and Sessions', () => {
     assert.equal(verifiedLink.err, null);
     assert.equal((await User.findById(emailUser._id)).googleId, 'google-id-bob');
 
-    // 6. Missing profile id or email returns an error
+    // 6. Missing profile id or email returns failure without throwing 500
     const missingId = await runVerifyGoogle({ emails: [{ value: 'x@example.com', verified: true }] });
-    assert.match(missingId.err?.message || '', /No Google ID/i);
+    assert.equal(missingId.err, null);
+    assert.equal(missingId.user, false);
+    assert.match(missingId.info?.message || '', /No Google ID/i);
     const missingEmail = await runVerifyGoogle({ id: 'g-no-email', emails: [] });
-    assert.match(missingEmail.err?.message || '', /No email/i);
+    assert.equal(missingEmail.err, null);
+    assert.equal(missingEmail.user, false);
+    assert.match(missingEmail.info?.message || '', /No email/i);
+  });
+
+  test('T04: mismatched or unverified Google account redirects to failureRedirect instead of returning 500', async () => {
+    await User.create({
+      name: 'Existing Google User',
+      email: 'existing.google@example.com',
+      googleId: 'existing-google-id',
+      isVerified: true,
+    });
+
+    const googleStrategy = passport._strategies.google;
+    const origGetToken = googleStrategy._oauth2.getOAuthAccessToken;
+    const origUserProfile = googleStrategy.userProfile;
+
+    const triggerCallbackWithProfile = async (profile) => {
+      const initRes = await fetch(`${baseUrl}/api/auth/google`, { redirect: 'manual' });
+      assert.equal(initRes.status, 302);
+      const state = new URL(initRes.headers.get('location')).searchParams.get('state');
+      const cookies = parseCookies(initRes.headers.getSetCookie());
+
+      googleStrategy._oauth2.getOAuthAccessToken = (_code, _params, cb) =>
+        cb(null, 'mock-google-access', 'mock-google-refresh', {});
+      googleStrategy.userProfile = (_accessToken, cb) => cb(null, profile);
+
+      try {
+        return await fetch(`${baseUrl}/api/auth/google/callback?code=valid-code&state=${state}`, {
+          headers: { Cookie: `oauthState=${cookies.oauthState}` },
+          redirect: 'manual',
+        });
+      } finally {
+        googleStrategy._oauth2.getOAuthAccessToken = origGetToken;
+        googleStrategy.userProfile = origUserProfile;
+      }
+    };
+
+    const mismatchRes = await triggerCallbackWithProfile({
+      id: 'different-google-id',
+      displayName: 'Impersonator',
+      emails: [{ value: 'existing.google@example.com', verified: true }],
+    });
+    assert.equal(mismatchRes.status, 302);
+    assert.equal(mismatchRes.headers.get('location'), 'http://localhost:5173/login?error=auth_failed');
+
+    const unverifiedRes = await triggerCallbackWithProfile({
+      id: 'brand-new-google-id',
+      displayName: 'Unverified User',
+      emails: [{ value: 'unverified.callback@example.com', verified: false }],
+    });
+    assert.equal(unverifiedRes.status, 302);
+    assert.equal(unverifiedRes.headers.get('location'), 'http://localhost:5173/login?error=auth_failed');
   });
 
   // ---------------------------------------------------------------- T05: Public route allowlist & 401 enforcement
