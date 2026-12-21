@@ -61,14 +61,27 @@ const positiveIntParam = (max, label) =>
       message: `${label} must be between 1 and ${max}`,
     });
 
+const hasControlChars = (value) => {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) <= 0x1f) {
+      return true;
+    }
+  }
+  return false;
+};
+
 export const taskQuerySchema = z.object({
   status: z.enum(TASK_STATUSES).optional(),
   priority: z.enum(TASK_PRIORITIES).optional(),
   category: z.enum(TASK_CATEGORIES).optional(),
   search: z
     .string()
-    .trim()
-    .max(MAX_TASK_SEARCH_LENGTH, `Search query cannot exceed ${MAX_TASK_SEARCH_LENGTH} characters`)
+    .refine((val) => !hasControlChars(val), 'Search query cannot contain control characters')
+    .transform((val) => val.trim())
+    .refine(
+      (val) => val.length <= MAX_TASK_SEARCH_LENGTH,
+      `Search query cannot exceed ${MAX_TASK_SEARCH_LENGTH} characters`
+    )
     .optional(),
   page: positiveIntParam(10000, 'Page').optional(),
   limit: positiveIntParam(MAX_TASK_PAGE_SIZE, 'Limit').optional(),

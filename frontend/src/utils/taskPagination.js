@@ -1,5 +1,6 @@
 export const MAX_SEARCH_LENGTH = 100;
 export const TASK_PAGE_SIZE = 50;
+export const MAX_TASK_PAGES = 200;
 
 export function buildTaskQueryParams(filters = {}, page = 1) {
   const params = { page, limit: TASK_PAGE_SIZE };
@@ -23,16 +24,24 @@ export function buildTaskQueryParams(filters = {}, page = 1) {
   return params;
 }
 
-export async function fetchAllTasks(apiClient, filters = {}, { signal } = {}) {
+export async function fetchAllTasks(
+  apiClient,
+  filters = {},
+  { signal, maxPages = MAX_TASK_PAGES } = {}
+) {
   const tasks = [];
   let page = 1;
   let totalPages = 1;
+  const pageCap = Number.isInteger(maxPages) && maxPages >= 1 ? maxPages : MAX_TASK_PAGES;
 
   do {
     const params = buildTaskQueryParams(filters, page);
     const res = await apiClient.get('/tasks', signal ? { params, signal } : { params });
     const payload = res?.data || {};
     const pageTasks = Array.isArray(payload.data) ? payload.data : [];
+    if (pageTasks.length === 0) {
+      break;
+    }
     tasks.push(...pageTasks);
 
     if (typeof payload.totalPages === 'number' && payload.totalPages >= 1) {
@@ -46,7 +55,7 @@ export async function fetchAllTasks(apiClient, filters = {}, { signal } = {}) {
     }
 
     page += 1;
-  } while (page <= totalPages);
+  } while (page <= totalPages && page <= pageCap);
 
   return tasks;
 }

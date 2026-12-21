@@ -28,7 +28,6 @@ let server;
 let baseUrl;
 let owner;
 let other;
-let dottedUser;
 
 const requestJson = async (path, { method = 'GET', user = owner, body } = {}) => {
   const headers = {};
@@ -52,10 +51,9 @@ before(async () => {
   mongoServer = await MongoMemoryServer.create();
   await mongoose.connect(mongoServer.getUri('r5_validation_test'));
 
-  [owner, other, dottedUser] = await User.create([
+  [owner, other] = await User.create([
     { name: 'R5 Owner', email: 'r5.owner@example.com', isVerified: true },
     { name: 'R5 Other', email: 'r5.other@example.com', isVerified: true },
-    { name: 'Dotted User', email: 'a.b+1@example.com', isVerified: true },
   ]);
 
   const app = express();
@@ -80,7 +78,7 @@ beforeEach(async () => {
 });
 
 describe('R5 / ISP-05 Input Validation and NoSQL Injection Prevention', () => {
-  test('T15: GET /api/tasks validates query params, rejects unknown fields/operators, escapes search regex, matches normalised assignee, and paginates with maxTimeMS(2000)', async (t) => {
+  test('T15: GET /api/tasks validates query params, rejects unknown fields, operators, and control characters, and escapes search regex', async () => {
     const invalidQueries = [
       '?unknown=1',
       '?$where=1',
@@ -89,6 +87,10 @@ describe('R5 / ISP-05 Input Validation and NoSQL Injection Prevention', () => {
       '?category=invalid_cat',
       '?status[$ne]=done',
       '?search[$regex]=.*',
+      '?search=%00',
+      '?search=hello%00world',
+      '?search=%1f',
+      '?search=%0a',
       `?search=${'a'.repeat(101)}`,
       '?page=0',
       '?page=-1',
@@ -104,7 +106,7 @@ describe('R5 / ISP-05 Input Validation and NoSQL Injection Prevention', () => {
       assert.equal(res.data.success, false);
     }
 
-    // Seed tasks for regex escaping and assignee email normalization tests
+    // Seed tasks for regex escaping test
     await Task.create([
       {
         user: owner._id,
@@ -122,21 +124,6 @@ describe('R5 / ISP-05 Input Validation and NoSQL Injection Prevention', () => {
         priority: 'low',
         category: 'general',
       },
-      {
-        user: other._id,
-        title: 'Assigned to dotted email',
-        assignee: { name: 'Dotted', email: 'a.b+1@example.com' },
-      },
-      {
-        user: other._id,
-        title: 'Assigned to similar non-dotted email',
-        assignee: { name: 'Lookalike', email: 'axb+1@example.com' },
-      },
-      {
-        user: other._id,
-        title: 'Multi-assignee normalised match',
-        assignees: [{ name: 'Owner', email: 'R5.OWNER@EXAMPLE.COM' }],
-      },
     ]);
 
     // Escaped search must match only the literal metacharacter title, not urgent123
@@ -146,24 +133,14 @@ describe('R5 / ISP-05 Input Validation and NoSQL Injection Prevention', () => {
     assert.equal(searchRes.status, 200);
     assert.equal(searchRes.data.count, 1);
     assert.equal(searchRes.data.data[0].title, 'Fix [urgent].*+? bug');
+  });
 
-    // Dotted+plus email matches exact normalized email only, not regex '.' wildcard lookalike
-    const dottedRes = await requestJson('/api/tasks', { user: dottedUser });
-    assert.equal(dottedRes.status, 200);
-    assert.equal(dottedRes.data.count, 1);
-    assert.equal(dottedRes.data.data[0].title, 'Assigned to dotted email');
-
-    // Normalised uppercase email stored in assignees matches owner
-    const ownerRes = await requestJson('/api/tasks', { user: owner });
-    assert.equal(ownerRes.status, 200);
-    assert.equal(ownerRes.data.data.some((item) => item.title === 'Multi-assignee normalised match'), true);
-
-    // Pagination (>50 tasks) caps default page size at 50 and serves subsequent pages
+  test('T16: List tasks on a large test data set: at most 50 results per page; query stops at 2 seconds', async (t) => {
     await Task.insertMany(
-      Array.from({ length: 55 }, (_, i) => ({
+      Array.from({ length: 58 }, (_, i) => ({
         user: owner._id,
         title: `Paged task ${i + 1}`,
-        position: i + 10,
+        position: i + 1,
       }))
     );
 
@@ -171,6 +148,7 @@ describe('R5 / ISP-05 Input Validation and NoSQL Injection Prevention', () => {
     assert.equal(page1.status, 200);
     assert.equal(page1.data.limit, 50);
     assert.equal(page1.data.count, 50);
+    assert.equal(page1.data.data.length, 50);
     assert.equal(page1.data.total, 58);
     assert.equal(page1.data.totalPages, 2);
 
@@ -178,15 +156,32 @@ describe('R5 / ISP-05 Input Validation and NoSQL Injection Prevention', () => {
     assert.equal(page2.status, 200);
     assert.equal(page2.data.page, 2);
     assert.equal(page2.data.count, 8);
+    assert.equal(page2.data.data.length, 8);
 
-    // Verify maxTimeMS(2000) is applied on Task.find and Task.countDocuments
+    const tooLargePage = await requestJson('/api/tasks?limit=51');
+    assert.equal(tooLargePage.status, 400);
+
+    // Verify maxTimeMS(2000) is set on both Task.find and Task.countDocuments
     const originalFind = Task.find.bind(Task);
-    const maxTimeCalls = [];
+    const originalCount = Task.countDocuments.bind(Task);
+    const findMaxTimeCalls = [];
+    const countMaxTimeCalls = [];
+
     t.mock.method(Task, 'find', (...args) => {
       const query = originalFind(...args);
       const originalMaxTime = query.maxTimeMS.bind(query);
       query.maxTimeMS = (ms) => {
-        maxTimeCalls.push(ms);
+        findMaxTimeCalls.push(ms);
+        return originalMaxTime(ms);
+      };
+      return query;
+    });
+
+    t.mock.method(Task, 'countDocuments', (...args) => {
+      const query = originalCount(...args);
+      const originalMaxTime = query.maxTimeMS.bind(query);
+      query.maxTimeMS = (ms) => {
+        countMaxTimeCalls.push(ms);
         return originalMaxTime(ms);
       };
       return query;
@@ -195,10 +190,48 @@ describe('R5 / ISP-05 Input Validation and NoSQL Injection Prevention', () => {
     const timedRes = await requestJson('/api/tasks?page=1&limit=10');
     assert.equal(timedRes.status, 200);
     assert.equal(timedRes.data.count, 10);
-    assert.deepEqual(maxTimeCalls, [2000]);
+    assert.deepEqual(findMaxTimeCalls, [2000]);
+    assert.deepEqual(countMaxTimeCalls, [2000]);
   });
 
-  test('T16: Rejects descriptions over 5,000 characters, invalid assignee emails, unknown fields, and invalid task IDs on create/update/delete', async (t) => {
+  test("T17: Create accounts with similar addresses using '.' and '+' and assign tasks to one of them: each account sees only its own or exactly assigned tasks", async () => {
+    const [dotAccount, xAccount, plusAccount] = await User.create([
+      { name: 'Dot Account', email: 'a.b@example.com', isVerified: true },
+      { name: 'X Account', email: 'axb@example.com', isVerified: true },
+      { name: 'Plus Account', email: 'a.b+1@example.com', isVerified: true },
+    ]);
+
+    await Task.create([
+      {
+        user: owner._id,
+        title: 'Task for a.b',
+        assignee: { name: 'Dot Account', email: 'A.B@Example.COM' },
+      },
+      {
+        user: owner._id,
+        title: 'Task for a.b+1',
+        assignees: [{ name: 'Plus Account', email: 'a.b+1@example.com' }],
+      },
+      {
+        user: xAccount._id,
+        title: 'Owned by axb',
+      },
+    ]);
+
+    const dotRes = await requestJson('/api/tasks', { user: dotAccount });
+    assert.equal(dotRes.status, 200);
+    assert.deepEqual(dotRes.data.data.map((item) => item.title), ['Task for a.b']);
+
+    const xRes = await requestJson('/api/tasks', { user: xAccount });
+    assert.equal(xRes.status, 200);
+    assert.deepEqual(xRes.data.data.map((item) => item.title), ['Owned by axb']);
+
+    const plusRes = await requestJson('/api/tasks', { user: plusAccount });
+    assert.equal(plusRes.status, 200);
+    assert.deepEqual(plusRes.data.data.map((item) => item.title), ['Task for a.b+1']);
+  });
+
+  test('Rejects descriptions over 5,000 characters, invalid assignee emails, unknown fields, and invalid task IDs on create/update/delete', async (t) => {
     const tooLongDescription = 'x'.repeat(5001);
     const maxDescription = 'x'.repeat(5000);
 
@@ -288,7 +321,7 @@ describe('R5 / ISP-05 Input Validation and NoSQL Injection Prevention', () => {
     assert.equal(await Task.findById(taskId), null);
   });
 
-  test('T17: Bulk route rejects invalid IDs/actions/values/extra fields, User email regex avoids ReDoS, and voice process validates body', async (t) => {
+  test('Bulk route rejects invalid IDs/actions/values/extra fields, User email regex avoids ReDoS, and voice process validates body', async (t) => {
     const ownedTasks = await Task.create([
       { user: owner._id, title: 'Bulk 1', status: 'todo', priority: 'low', category: 'general' },
       { user: owner._id, title: 'Bulk 2', status: 'todo', priority: 'low', category: 'general' },

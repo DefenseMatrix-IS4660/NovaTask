@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   MAX_SEARCH_LENGTH,
+  MAX_TASK_PAGES,
   TASK_PAGE_SIZE,
   buildTaskQueryParams,
   fetchAllTasks,
@@ -86,6 +87,40 @@ describe('R5 / ISP-05 Frontend Task Pagination and Search', () => {
 
     const fullPageTasks = await fetchAllTasks(fullPageApi);
     assert.equal(fullPageTasks.length, TASK_PAGE_SIZE + 1);
+  });
+
+  test('fetchAllTasks stops at MAX_TASK_PAGES on a server that never ends and stops on empty pages', async () => {
+    let neverEndingCalls = 0;
+    const neverEndingServer = {
+      async get(_url, { params }) {
+        neverEndingCalls += 1;
+        return {
+          data: {
+            data: [{ _id: `endless-${params.page}` }],
+            totalPages: 999999,
+          },
+        };
+      },
+    };
+
+    const cappedTasks = await fetchAllTasks(neverEndingServer);
+    assert.equal(neverEndingCalls, MAX_TASK_PAGES);
+    assert.equal(cappedTasks.length, MAX_TASK_PAGES);
+
+    let emptyNextCalls = 0;
+    const emptySecondPageServer = {
+      async get(_url, { params }) {
+        emptyNextCalls += 1;
+        if (params.page === 1) {
+          return { data: { data: [{ _id: 'only-item' }], totalPages: 10 } };
+        }
+        return { data: { data: [], totalPages: 10 } };
+      },
+    };
+
+    const partialTasks = await fetchAllTasks(emptySecondPageServer);
+    assert.equal(emptyNextCalls, 2);
+    assert.deepEqual(partialTasks, [{ _id: 'only-item' }]);
   });
 
   test('TasksPage and DashboardPage use fetchAllTasks and VoiceContext does not load /tasks', () => {
