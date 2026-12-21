@@ -6,11 +6,14 @@ import { testSigningKeys } from './support/signingKeys.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
+import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 
+import { signingKeys } from '../config/secrets.js';
 import User from '../models/User.js';
 import OAuthState from '../models/OAuthState.js';
 import SecurityEvent from '../models/SecurityEvent.js';
@@ -58,6 +61,46 @@ const startServerProcess = async (env) => {
     });
   });
   return { child, url: `http://127.0.0.1:${port}` };
+};
+
+const otpKey = randomBytes(32).toString('base64');
+const hmacOtp = (otp) => createHmac('sha256', Buffer.from(otpKey, 'base64')).update(otp).digest('hex');
+
+// Deployment-equivalent build: server.js in its own process with NODE_ENV=production, on the
+// test database. VERCEL is unset only so that the process listens on a port.
+const startProductionServer = () => {
+  const env = {
+    ...process.env,
+    NODE_ENV: 'production',
+    OTP_HMAC_KEY: otpKey,
+    SMTP_HOST: 'localhost',
+    SMTP_PORT: '2525',
+    SMTP_USER: 'sender@example.com',
+    SMTP_PASS: randomBytes(32).toString('base64'),
+  };
+  delete env.VERCEL;
+  delete env.NODE_TEST_CONTEXT;
+  return startServerProcess(env);
+};
+
+const postJson = (url, body, headers = {}) =>
+  fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+
+// Lower-case attributes of the refreshToken Set-Cookie header, for example 'httponly'
+const refreshCookieFlags = (res) => {
+  const header = res.headers.getSetCookie().find((c) => c.startsWith('refreshToken='));
+  assert.ok(header, 'Expected a refreshToken cookie');
+  return header.split(';').slice(1).map((attribute) => attribute.trim().toLowerCase());
+};
+
+const assertCookieFlags = (flags, expected) => {
+  for (const flag of expected) {
+    assert.ok(flags.includes(flag), `Expected ${flag} in refreshToken cookie: ${flags.join('; ')}`);
+  }
 };
 
 // Recursively collects every registered HTTP route from the Express app router stack.
@@ -396,6 +439,33 @@ describe('R2 / ISP-02 Authentication and Sessions', () => {
     assert.equal(unverifiedRes.headers.get('location'), 'http://localhost:5173/login?error=auth_failed');
   });
 
+  test('T04: removed mock OAuth route issues no token or cookie in a production build, signed out (401) or signed in (404)', async () => {
+    const user = await User.create({ name: 'Mock Route Check', email: 'mockcheck@example.com', isVerified: true });
+    const attempt = { provider: 'google', email: 'mock.attacker@example.com', name: 'Attacker' };
+
+    const production = await startProductionServer();
+    try {
+      const anonymousRes = await postJson(`${production.url}/api/auth/oauth-mock`, attempt);
+      const signedInRes = await postJson(`${production.url}/api/auth/oauth-mock`, attempt, {
+        Authorization: `Bearer ${generateAccessToken(user)}`,
+      });
+
+      for (const [res, status] of [[anonymousRes, 401], [signedInRes, 404]]) {
+        assert.equal(res.status, status);
+        assert.deepEqual(res.headers.getSetCookie(), []);
+        // The body is only an error: no access token, refresh token or user record
+        const body = await res.json();
+        assert.deepEqual(Object.keys(body).sort(), ['error', 'success']);
+        assert.equal(body.success, false);
+      }
+    } finally {
+      production.child.kill();
+    }
+
+    assert.equal(await User.countDocuments({ email: 'mock.attacker@example.com' }), 0);
+    assert.deepEqual((await User.findById(user._id).lean()).refreshTokens, []);
+  });
+
   // ---------------------------------------------------------------- T05: Public route allowlist & 401 enforcement
 
   test('T05: every route outside publicRoutes returns 401 without a token, and voice stays off the list', async () => {
@@ -627,5 +697,183 @@ describe('R2 / ISP-02 Authentication and Sessions', () => {
     } finally {
       offlineServer.child.kill();
     }
+  });
+
+  test('T06: sign-up and OTP sign-in limiter shares one count across instances and refuses requests when its store is unavailable', async () => {
+    const authPaths = [
+      '/api/auth/register',
+      '/api/auth/verify-otp',
+      '/api/auth/login/send-otp',
+      '/api/auth/login/verify-otp',
+    ];
+    // Behind the Vercel proxy every instance sees the client address in X-Forwarded-For
+    const client = { 'X-Forwarded-For': '198.51.100.23' };
+
+    const secondInstanceServer = await startProductionServer();
+    try {
+      const instances = [baseUrl, secondInstanceServer.url];
+
+      // 15 requests split across both instances and all four routes are allowed
+      for (let i = 0; i < 15; i += 1) {
+        const res = await postJson(`${instances[i % 2]}${authPaths[Math.floor(i / 2) % 4]}`, {}, client);
+        assert.equal(res.status, 400);
+      }
+
+      // The 16th request is refused on every route of either instance
+      for (const instance of instances) {
+        for (const path of authPaths) {
+          const res = await postJson(`${instance}${path}`, {}, client);
+          assert.equal(res.status, 429, `Expected 429 for ${path}`);
+          assert.match((await res.json()).error, /Too many login attempts/);
+        }
+      }
+    } finally {
+      secondInstanceServer.child.kill();
+    }
+
+    const counter = await mongoose.connection.collection('ratelimithits').findOne({ _id: 'auth:198.51.100.23' });
+    assert.equal(counter.hits, 15 + 8);
+
+    // While MongoDB is unreachable the limiter refuses instead of counting per instance
+    const offlineEnv = {
+      ...process.env,
+      MONGODB_URI: 'mongodb://127.0.0.1:1/novatask_offline?serverSelectionTimeoutMS=50&connectTimeoutMS=50',
+    };
+    delete offlineEnv.VERCEL;
+    delete offlineEnv.NODE_TEST_CONTEXT;
+
+    const offlineServer = await startServerProcess(offlineEnv);
+    try {
+      // A valid body, so the refusal must come from the limiter and not from input validation
+      const validBody = { name: 'Offline User', email: 'offline.user@example.com', otp: '123456' };
+      for (const path of authPaths) {
+        const res = await postJson(`${offlineServer.url}${path}`, validBody);
+        assert.equal(res.status, 503, `Expected 503 for ${path}`);
+        assert.equal((await res.json()).error, 'Rate limit store unavailable');
+      }
+    } finally {
+      offlineServer.child.kill();
+    }
+  });
+
+  test('T06: an expired refresh token is refused with 401 even when it is correctly signed and still stored', async () => {
+    const user = await User.create({ name: 'Expired Session', email: 'expired.session@example.com', isVerified: true });
+    const issuedAt = Math.floor(Date.now() / 1000) - 8 * 24 * 60 * 60;
+    const expiredToken = jwt.sign(
+      { id: String(user._id), jti: randomUUID(), purpose: 'refresh', iat: issuedAt, exp: issuedAt + 7 * 24 * 60 * 60 },
+      signingKeys().refresh,
+      { algorithm: 'HS256' }
+    );
+    user.refreshTokens = [hashToken(expiredToken)];
+    await user.save();
+
+    // Signature and claims are valid; only the expiry is past
+    const claims = jwt.verify(expiredToken, signingKeys().refresh, { algorithms: ['HS256'], ignoreExpiration: true });
+    assert.equal(claims.purpose, 'refresh');
+    assert.equal(verifyRefreshToken(expiredToken), null);
+
+    const res = await fetch(`${baseUrl}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { Cookie: `refreshToken=${expiredToken}` },
+    });
+    assert.equal(res.status, 401);
+    assert.deepEqual(res.headers.getSetCookie(), []);
+
+    // Nothing was rotated and the failure is recorded
+    assert.deepEqual((await User.findById(user._id).lean()).refreshTokens, [hashToken(expiredToken)]);
+    const events = await SecurityEvent.find({ eventType: 'token_refresh_failure' }).lean();
+    assert.deepEqual(events.map((e) => e.reason), ['invalid_token']);
+  });
+
+  test('T06: a refresh token removed by logout is refused with 401', async () => {
+    const user = await User.create({ name: 'Logout Tester', email: 'logout.tester@example.com', isVerified: true });
+    const loggedOutToken = generateRefreshToken(user);
+    const otherDeviceToken = generateRefreshToken(user);
+    user.refreshTokens = [hashToken(loggedOutToken), hashToken(otherDeviceToken)];
+    await user.save();
+
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${generateAccessToken(user)}`,
+        Cookie: `refreshToken=${loggedOutToken}`,
+      },
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.ok(logoutRes.headers.getSetCookie().some((c) => c.startsWith('refreshToken=;')));
+
+    // Logout removes only the hash of its own token
+    assert.deepEqual((await User.findById(user._id).lean()).refreshTokens, [hashToken(otherDeviceToken)]);
+
+    const reuseRes = await fetch(`${baseUrl}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { Cookie: `refreshToken=${loggedOutToken}` },
+    });
+    assert.equal(reuseRes.status, 401);
+    const events = await SecurityEvent.find({ eventType: 'token_refresh_failure' }).lean();
+    assert.deepEqual(events.map((e) => e.reason), ['token_not_active']);
+  });
+
+  test('T06: refresh cookies are HttpOnly, Secure and SameSite=Strict after OTP sign-in and renewal in a production build', async () => {
+    const otp = '482913';
+    const user = await User.create({ name: 'Cookie Check', email: 'cookie.check@example.com', isVerified: true });
+    user.otp = { verifier: hmacOtp(otp), expiresAt: new Date(Date.now() + 10 * 60 * 1000) };
+    await user.save();
+
+    const production = await startProductionServer();
+    try {
+      const signInRes = await postJson(`${production.url}/api/auth/login/verify-otp`, { email: user.email, otp });
+      assert.equal(signInRes.status, 200);
+      assertCookieFlags(refreshCookieFlags(signInRes), ['httponly', 'secure', 'samesite=strict']);
+
+      const signInCookie = signInRes.headers.getSetCookie().find((c) => c.startsWith('refreshToken='));
+      const renewalRes = await fetch(`${production.url}/api/auth/refresh`, {
+        method: 'POST',
+        headers: { Cookie: signInCookie.split(';')[0] },
+      });
+      assert.equal(renewalRes.status, 200);
+      assertCookieFlags(refreshCookieFlags(renewalRes), ['httponly', 'secure', 'samesite=strict']);
+    } finally {
+      production.child.kill();
+    }
+  });
+
+  test('T06: Google sign-in sets the refresh cookie HttpOnly, Secure and SameSite=Lax when NODE_ENV=production', async () => {
+    const initRes = await fetch(`${baseUrl}/api/auth/google`, { redirect: 'manual' });
+    assert.equal(initRes.status, 302);
+    const state = new URL(initRes.headers.get('location')).searchParams.get('state');
+    const { oauthState } = parseCookies(initRes.headers.getSetCookie());
+
+    // Google's token and profile endpoints are stubbed; the cookie options are read per request
+    const googleStrategy = passport._strategies.google;
+    const origGetToken = googleStrategy._oauth2.getOAuthAccessToken;
+    const origUserProfile = googleStrategy.userProfile;
+    googleStrategy._oauth2.getOAuthAccessToken = (_code, _params, cb) => cb(null, 'mock-google-access', 'mock-google-refresh', {});
+    googleStrategy.userProfile = (_accessToken, cb) =>
+      cb(null, {
+        id: 'google-cookie-user-1',
+        displayName: 'Google Cookie User',
+        emails: [{ value: 'google.cookie@example.com', verified: true }],
+        photos: [],
+      });
+
+    let callbackRes;
+    process.env.NODE_ENV = 'production';
+    try {
+      callbackRes = await fetch(`${baseUrl}/api/auth/google/callback?code=valid-code&state=${state}`, {
+        headers: { Cookie: `oauthState=${oauthState}` },
+        redirect: 'manual',
+      });
+    } finally {
+      process.env.NODE_ENV = 'test';
+      googleStrategy._oauth2.getOAuthAccessToken = origGetToken;
+      googleStrategy.userProfile = origUserProfile;
+    }
+
+    assert.equal(callbackRes.status, 302);
+    assert.equal(callbackRes.headers.get('location'), 'http://localhost:5173/login');
+    const flags = refreshCookieFlags(callbackRes);
+    assertCookieFlags(flags, ['httponly', 'secure', 'samesite=lax']);
+    assert.equal(flags.includes('samesite=strict'), false);
   });
 });
