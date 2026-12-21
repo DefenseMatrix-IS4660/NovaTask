@@ -260,6 +260,16 @@ const otpEmailHtml = ({ name, heading, intro, footer }) => `
   </div>
 `;
 
+// ISP-06 6.5: the reply to the client stays generic, so a failed delivery is recorded here
+// for the team with the pseudonymised user only (no address and no code)
+const recordOtpDeliveryFailure = (userId, reason) =>
+  recordSecurityEvent({
+    eventType: 'otp_delivery_failure',
+    outcome: 'failure',
+    reason,
+    userId,
+  });
+
 export const issueOtpForUser = async ({
   user,
   email,
@@ -273,6 +283,7 @@ export const issueOtpForUser = async ({
   try {
     resendClaim = await claimOtpResend(user._id);
   } catch {
+    await recordOtpDeliveryFailure(user._id, 'resend_claim_failed');
     return { status: 'unavailable' };
   }
   if (!resendClaim.allowed) return { status: 'limited' };
@@ -288,24 +299,10 @@ export const issueOtpForUser = async ({
   try {
     await sendEmail({ email, subject, html });
   } catch {
+    await recordOtpDeliveryFailure(user._id, 'send_failed');
     return { status: 'unavailable' };
   }
   return { status: 'sent' };
-};
-
-const respondToOtpSendResult = (res, next, result) => {
-  if (result.status === 'unavailable') {
-    next(new ErrorResponse('OTP sending is temporarily unavailable', 503));
-    return true;
-  }
-  if (result.status === 'limited') {
-    res.status(200).json({
-      success: true,
-      message: OTP_SEND_GENERIC_MESSAGE,
-    });
-    return true;
-  }
-  return false;
 };
 
 const objectIdSchema = z.string().length(24).regex(/^[a-f\d]{24}$/i);
@@ -345,7 +342,8 @@ export const register = async (req, res, next) => {
       user.name = name;
     }
 
-    const sendResult = await issueOtpForUser({
+    // Sent, limited and undelivered codes all get the generic reply below (ISP-06 6.5)
+    await issueOtpForUser({
       user,
       email: normalizedEmail,
       name,
@@ -354,7 +352,6 @@ export const register = async (req, res, next) => {
       intro: 'Thank you for signing up for NovaTask Workspace. To complete your registration, please enter the following One-Time Password (OTP) verification code:',
       footer: 'This code is valid for 10 minutes. If you did not request this code, please ignore this email.',
     });
-    if (respondToOtpSendResult(res, next, sendResult)) return;
 
     res.status(200).json({
       success: true,
@@ -709,7 +706,8 @@ export const loginSendOtp = async (req, res, next) => {
       });
     }
 
-    const sendResult = await issueOtpForUser({
+    // Sent, limited and undelivered codes all get the generic reply below (ISP-06 6.5)
+    await issueOtpForUser({
       user,
       email: normalizedEmail,
       name: user.name,
@@ -718,7 +716,6 @@ export const loginSendOtp = async (req, res, next) => {
       intro: 'Use the following One-Time Password (OTP) code to log in to your NovaTask Workspace:',
       footer: 'This code is valid for 10 minutes. If you did not request this login code, please secure your account.',
     });
-    if (respondToOtpSendResult(res, next, sendResult)) return;
 
     res.status(200).json({
       success: true,
