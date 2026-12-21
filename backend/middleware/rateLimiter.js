@@ -21,17 +21,6 @@ export const apiLimiter = rateLimit({
   store: new MongoRateLimitStore({ prefix: 'api:' }),
 });
 
-export const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 15, // Limit each IP to 15 login/register attempts per windowMs
-  message: {
-    success: false,
-    error: 'Too many login attempts from this IP, please try again after 15 minutes',
-  },
-  standardHeaders: true,
-  legacyHeaders: false,
-});
-
 // ISP-02: shared store limiters that fail closed when MongoDB is unavailable
 const createStrictAuthLimiter = ({ prefix, max, error }) =>
   rateLimit({
@@ -45,6 +34,13 @@ const createStrictAuthLimiter = ({ prefix, max, error }) =>
     legacyHeaders: false,
     store: new MongoRateLimitStore({ prefix, failClosed: true }),
   });
+
+// ISP-02 2.6: register, verify-otp and both OTP sign-in steps share one count per IP
+export const authLimiter = createStrictAuthLimiter({
+  prefix: 'auth:',
+  max: 15, // Limit each IP to 15 login/register attempts per 15 minutes
+  error: 'Too many login attempts from this IP, please try again after 15 minutes',
+});
 
 export const refreshLimiter = createStrictAuthLimiter({
   prefix: 'auth-refresh:',
